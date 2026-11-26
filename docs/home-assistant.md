@@ -104,8 +104,10 @@ longest planned gap so quiet hours do not mark the device unavailable.
 
 ## MQTT surface
 
-Device id is `<hostname>-<mac6>`, e.g. `reterm-e1001-a1b2c3` (same suffix as
-the provisioning AP name).
+New devices use `<hostname>-<mac>` with the full twelve-digit factory MAC,
+for example `reterm-e1001-7c4fad123456`. Devices configured for MQTT on older
+firmware keep their six-digit suffix when they upgrade.
+The provisioning AP and MQTT use the same persisted device ID.
 
 | Topic | Direction | Retained | Payload |
 |---|---|---|---|

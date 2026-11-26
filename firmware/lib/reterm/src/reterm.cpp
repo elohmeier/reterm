@@ -10,6 +10,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <esp_mac.h>
 #include <esp_ota_ops.h>
 #include <esp_random.h>
 #include <esp_sleep.h>
@@ -64,6 +65,7 @@ struct HaConfig {
   bool enabled() const { return host.length() > 0; }
 };
 constexpr char kHaPrefsNamespace[] = "reterm-ha";
+constexpr char kStatusPrefsNamespace[] = "reterm-status";
 constexpr uint32_t kMaxWakeMinutes = 24 * 60;
 constexpr uint32_t kDefaultWakeMinutes = 60;
 
@@ -228,6 +230,36 @@ const char *wakeReason() {
   }
 }
 
+String deviceId() {
+  static String id;
+  if (!id.isEmpty()) return id;
+
+  Preferences status;
+  if (!status.begin(kStatusPrefsNamespace, false)) return "";
+  String suffix = status.getString("id_suffix", "");
+  if (suffix.isEmpty()) {
+    uint8_t mac[6];
+    if (esp_efuse_mac_get_default(mac) != ESP_OK) return "";
+    // Older firmware always stored the broker host when configured. Releases
+    // with the status screen also saved the IP at a successful check-in.
+    Preferences broker;
+    const bool legacy = status.isKey("ip") ||
+                        (broker.begin(kHaPrefsNamespace, true) && broker.isKey("host"));
+    char formatted[13];
+    if (legacy) {
+      snprintf(formatted, sizeof(formatted), "%02x%02x%02x",
+               mac[2], mac[1], mac[0]);
+    } else {
+      snprintf(formatted, sizeof(formatted), "%02x%02x%02x%02x%02x%02x",
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+    if (status.putString("id_suffix", formatted) != strlen(formatted)) return "";
+    suffix = formatted;
+  }
+  id = String(g_board->hostname()) + "-" + suffix;
+  return id;
+}
+
 void loadHaConfig() {
   Preferences preferences;
   if (!preferences.begin(kHaPrefsNamespace, true)) return;
@@ -240,6 +272,8 @@ void loadHaConfig() {
 }
 
 bool saveHaConfig() {
+  // Store the ID before creating broker settings on a new installation.
+  if (deviceId().isEmpty()) return false;
   Preferences preferences;
   if (!preferences.begin(kHaPrefsNamespace, false)) return false;
   preferences.putString("host", g_haConfig.host);
@@ -1143,11 +1177,11 @@ bool connectSavedWifi() {
 }
 
 bool provisionWifi() {
-  const uint64_t chip = ESP.getEfuseMac();
-  char suffix[7];
-  snprintf(suffix, sizeof(suffix), "%06lx",
-           static_cast<unsigned long>(chip & 0xffffff));
-  const String apName = String(g_board->hostname()) + "-" + suffix;
+  const String apName = deviceId();
+  if (apName.isEmpty()) {
+    Serial.println("Could not save device identity for Wi-Fi provisioning");
+    return false;
+  }
   const String apPassword = makeToken().substring(0, 12);
   notePanelShowsSavedImage(false);
   g_board->drawProvisionScreen(apName, apPassword);
@@ -1347,15 +1381,6 @@ String pendingSchedulePayload;
 bool pendingCmdSeen = false;
 bool pendingWakeSeen = false;
 bool pendingScheduleSeen = false;
-
-// The AP-name suffix scheme: stable across reflashes, unique per unit.
-String haDeviceId() {
-  const uint64_t chip = ESP.getEfuseMac();
-  char suffix[7];
-  snprintf(suffix, sizeof(suffix), "%06lx",
-           static_cast<unsigned long>(chip & 0xffffff));
-  return String(g_board->hostname()) + "-" + suffix;
-}
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   String value;
@@ -1764,7 +1789,7 @@ bool applyPages(JsonArray list, uint32_t issued, String &detail) {
 // Status of the last successful check-in, for the board's status screen.
 void persistCheckinStatus() {
   Preferences preferences;
-  if (!preferences.begin("reterm-status", false)) return;
+  if (!preferences.begin(kStatusPrefsNamespace, false)) return;
   preferences.putUInt("last", nowEpoch());
   preferences.putInt("rssi", WiFi.RSSI());
   preferences.putString("ssid", WiFi.SSID());
@@ -2044,7 +2069,11 @@ bool runHaCheckin(bool allowSession) {
     return false;
   }
 
-  const String id = haDeviceId();
+  const String id = deviceId();
+  if (id.isEmpty()) {
+    Serial.println("Check-in skipped: could not save device identity");
+    return false;
+  }
   mqttStateTopic = "reterm/" + id + "/state";
   mqttCmdTopic = "reterm/" + id + "/cmd";
   mqttSetWakeTopic = "reterm/" + id + "/set/wake-interval";
@@ -2261,7 +2290,7 @@ Status status() {
   out.batteryMv = g_batteryMv;
   out.batteryPct = batteryPercent(g_batteryMv);
   Preferences preferences;
-  if (preferences.begin("reterm-status", true)) {
+  if (preferences.begin(kStatusPrefsNamespace, true)) {
     out.lastCheckin = preferences.getUInt("last", 0);
     out.rssi = preferences.getInt("rssi", 0);
     out.ssid = preferences.getString("ssid", "");
