@@ -14,6 +14,7 @@ from reterm_photos.ota import (
     FleetOtaManager,
     build_ha_update_discovery,
     extract_firmware_version,
+    format_ha_version,
     release_url_for_version,
 )
 from reterm_photos.staging import HttpStager
@@ -42,6 +43,8 @@ def test_discovery_payload_and_helpers():
         release_url_for_version("2026.11.29-83ba045")
         == "https://github.com/elohmeier/reterm/commit/83ba045"
     )
+    assert format_ha_version("2026.11.29-83ba045") == "2026.11.29 (83ba045)"
+    assert format_ha_version("dev") == "dev"
 
 
 def test_fleet_ota_lifecycle_discover_install_confirm(tmp_path: Path):
@@ -93,8 +96,8 @@ def test_fleet_ota_lifecycle_discover_install_confirm(tmp_path: Path):
     # 2. Poll CI manifests -> update becomes available in HA.
     mgr.check_releases()
     state1 = json.loads(str(published["reterm/reterm-e1004-a172e0/ota/state"]))
-    assert state1["installed_version"] == "2026.11.29-8899156"
-    assert state1["latest_version"] == "2026.11.29-83ba045"
+    assert state1["installed_version"] == "2026.11.29 (8899156)"
+    assert state1["latest_version"] == "2026.11.29 (83ba045)"
     assert state1["in_progress"] is False
 
     # 3. User clicks Install in HA -> stages firmware & publishes retained reterm/<id>/ota.
@@ -115,8 +118,8 @@ def test_fleet_ota_lifecycle_discover_install_confirm(tmp_path: Path):
     )
     assert published["reterm/reterm-e1004-a172e0/ota"] == ""
     state3 = json.loads(str(published["reterm/reterm-e1004-a172e0/ota/state"]))
-    assert state3["installed_version"] == "2026.11.29-83ba045"
-    assert state3["latest_version"] == "2026.11.29-83ba045"
+    assert state3["installed_version"] == "2026.11.29 (83ba045)"
+    assert state3["latest_version"] == "2026.11.29 (83ba045)"
     assert state3["in_progress"] is False
     db.close()
 

@@ -402,7 +402,10 @@ class MqttPublisher:
                 return False
             try:
                 info = self._client.publish(topic, payload, qos=qos, retain=retain)
-                if self._connected.is_set():
+                on_paho_thread = threading.current_thread() is getattr(
+                    self._client, "_thread", None
+                )
+                if self._connected.is_set() and not on_paho_thread:
                     info.wait_for_publish(timeout=5.0)
                 return True
             except Exception as exc:

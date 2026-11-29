@@ -39,6 +39,26 @@ MIN_FIRMWARE_BYTES = 100_000
 
 _FW_LABEL_RE = re.compile(rb'"fw":"([^"]{1,64})"')
 _COMMIT_SUFFIX_RE = re.compile(r"-([0-9a-f]{7,40})$")
+_CALVER_SHA_RE = re.compile(r"^(\d{4}\.\d{2}\.\d{2})-([0-9a-f]{7,40})$")
+
+
+def format_ha_version(version: str) -> str:
+    """Format `YYYY.MM.DD-<sha>` as `YYYY.MM.DD (<sha>)` for Home Assistant.
+
+    Home Assistant's `UpdateEntity` uses `AwesomeVersion` to decide whether
+    `latest_version` is newer than `installed_version`. For hyphenated git
+    SHAs on the same date (`2026.11.29-83ba045` vs `2026.11.29-8899156`),
+    AwesomeVersion compares the hex prefix numerically (`83 < 8899156`) and
+    wrongly marks a newer commit as older (`state: off`). Formatting as
+    `YYYY.MM.DD (<sha>)` puts the string in AwesomeVersion's `UNKNOWN` strategy,
+    so HA falls back to exact-match comparison and reliably surfaces every new
+    CI commit as an available update.
+    """
+    raw = version.strip()
+    match = _CALVER_SHA_RE.match(raw)
+    if match:
+        return f"{match.group(1)} ({match.group(2)})"
+    return raw
 
 
 def _safe_id(device_id: str) -> str:
@@ -219,8 +239,8 @@ class FleetOtaManager:
             summary_parts.append("Up to date.")
 
         state_payload = {
-            "installed_version": installed,
-            "latest_version": latest,
+            "installed_version": format_ha_version(installed),
+            "latest_version": format_ha_version(latest),
             "title": f"reterm {model}",
             "in_progress": in_progress,
             "release_summary": " ".join(summary_parts)[:255],
