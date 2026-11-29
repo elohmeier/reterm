@@ -195,4 +195,23 @@ def create_app(service: PhotoFrameService) -> FastAPI:
         await asyncio.to_thread(service.update_settings, patch)
         return await asyncio.to_thread(service.status_snapshot)
 
+    @app.get("/api/ota")
+    async def api_ota_status() -> dict[str, Any]:
+        return await asyncio.to_thread(service.ota.snapshot)
+
+    @app.post("/api/ota/check")
+    async def api_ota_check() -> dict[str, Any]:
+        await asyncio.to_thread(service.ota.check_releases)
+        return await asyncio.to_thread(service.ota.snapshot)
+
+    @app.post("/api/ota/{frame_id}/install")
+    async def api_ota_install(frame_id: str) -> dict[str, Any]:
+        try:
+            payload = await asyncio.to_thread(service.ota.install_update, frame_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ota": payload, "fleet_ota": await asyncio.to_thread(service.ota.snapshot)}
+
     return app

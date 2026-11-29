@@ -249,6 +249,11 @@ class MqttPublisher:
         configuration_url: str = "",
         on_frame_state: Callable[[dict[str, Any]], None] | None = None,
         on_control_command: Callable[[str, str], None] | None = None,
+        on_fleet_state: Callable[[str, dict[str, Any]], None] | None = None,
+        on_fleet_ota: Callable[[str, bytes], None] | None = None,
+        on_fleet_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_fleet_install: Callable[[str, str], None] | None = None,
+        on_connected: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -259,6 +264,11 @@ class MqttPublisher:
         self.configuration_url = configuration_url
         self._on_frame_state = on_frame_state
         self._on_control_command = on_control_command
+        self._on_fleet_state = on_fleet_state
+        self._on_fleet_ota = on_fleet_ota
+        self._on_fleet_event = on_fleet_event
+        self._on_fleet_install = on_fleet_install
+        self._on_connected = on_connected
         self._client: mqtt.Client | None = None
         self._connected = threading.Event()
         self._lock = threading.Lock()
@@ -289,7 +299,19 @@ class MqttPublisher:
                 self._connected.set()
                 cli.subscribe(f"reterm/{self.device_id}/state", qos=1)
                 cli.subscribe(f"reterm/{self.device_id}/photos/cmd/#", qos=1)
+                if (
+                    self._on_fleet_state
+                    or self._on_fleet_ota
+                    or self._on_fleet_event
+                    or self._on_fleet_install
+                ):
+                    cli.subscribe("reterm/+/state", qos=1)
+                    cli.subscribe("reterm/+/ota", qos=1)
+                    cli.subscribe("reterm/+/event", qos=1)
+                    cli.subscribe("reterm/+/ota/install", qos=1)
                 self.publish_discovery()
+                if self._on_connected:
+                    self._on_connected()
             else:
                 log.warning("MQTT connect returned reason_code=%s", reason_code)
 
@@ -329,8 +351,11 @@ class MqttPublisher:
         if topic == state_topic:
             try:
                 data = json.loads(payload.decode("utf-8"))
-                if isinstance(data, dict) and self._on_frame_state:
-                    self._on_frame_state(data)
+                if isinstance(data, dict):
+                    if self._on_frame_state:
+                        self._on_frame_state(data)
+                    if self._on_fleet_state:
+                        self._on_fleet_state(self.device_id, data)
             except Exception as exc:
                 log.warning("Malformed frame state on %s: %s", topic, exc)
             return
@@ -343,6 +368,31 @@ class MqttPublisher:
                     self._on_control_command(action, value)
                 except Exception as exc:
                     log.warning("Control command %s=%r failed: %s", action, value, exc)
+            return
+
+        parts = topic.split("/")
+        if len(parts) == 3 and parts[0] == "reterm":
+            _, frame_id, leaf = parts
+            if leaf == "state" and self._on_fleet_state:
+                try:
+                    data = json.loads(payload.decode("utf-8"))
+                    if isinstance(data, dict):
+                        self._on_fleet_state(frame_id, data)
+                except Exception as exc:
+                    log.warning("Malformed fleet state on %s: %s", topic, exc)
+            elif leaf == "ota" and self._on_fleet_ota:
+                self._on_fleet_ota(frame_id, payload)
+            elif leaf == "event" and self._on_fleet_event:
+                try:
+                    data = json.loads(payload.decode("utf-8"))
+                    if isinstance(data, dict):
+                        self._on_fleet_event(frame_id, data)
+                except Exception:
+                    pass
+        elif len(parts) == 4 and parts[0] == "reterm" and parts[2] == "ota" and parts[3] == "install":
+            if self._on_fleet_install:
+                value = payload.decode("utf-8", errors="replace").strip()
+                self._on_fleet_install(parts[1], value)
 
     def _publish(
         self, topic: str, payload: bytes | str, *, retain: bool = True, qos: int = 1
@@ -358,6 +408,9 @@ class MqttPublisher:
             except Exception as exc:
                 log.warning("MQTT publish to %s failed: %s", topic, exc)
                 return False
+
+    def publish_raw(self, topic: str, payload: bytes | str, retain: bool = True) -> bool:
+        return self._publish(topic, payload, retain=retain, qos=1)
 
     def publish_discovery(self) -> None:
         for topic, payload in build_ha_discovery_messages(

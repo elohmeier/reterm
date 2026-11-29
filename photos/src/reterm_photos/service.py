@@ -29,6 +29,7 @@ from .imaging import (
 )
 from .imaging.framing import open_photo
 from .imaging.saliency import estimate_smart_crop_center
+from .ota import FleetOtaManager
 from .publisher import MqttPublisher, build_pages_command, resolve_encoding
 from .scheduler import (
     DeckSlot,
@@ -98,6 +99,20 @@ class PhotoFrameService:
             configuration_url=config.ui_url,
             on_frame_state=self._handle_frame_state,
             on_control_command=self._handle_mqtt_control,
+            on_fleet_state=self._handle_fleet_state,
+            on_fleet_ota=self._handle_fleet_ota,
+            on_fleet_event=self._handle_fleet_event,
+            on_fleet_install=self._handle_fleet_install,
+            on_connected=self._handle_mqtt_connected,
+        )
+
+        self.ota = FleetOtaManager(
+            db=self.db,
+            stager=self.stager,
+            publish_fn=self._publish_raw_mqtt,
+            discovery_prefix=config.mqtt_discovery_prefix,
+            ota_base_url=config.ota_base_url,
+            enabled=config.ota_enabled,
         )
 
         self._bg_task: asyncio.Task[None] | None = None
@@ -182,6 +197,27 @@ class PhotoFrameService:
         )
 
     # ---------------------------------------------------------------- MQTT callbacks
+
+    def _publish_raw_mqtt(self, topic: str, payload: bytes | str, retain: bool = True) -> bool:
+        pub_raw = getattr(self.publisher, "publish_raw", None)
+        if callable(pub_raw):
+            return bool(pub_raw(topic, payload, retain))
+        return False
+
+    def _handle_mqtt_connected(self) -> None:
+        self.ota.on_mqtt_connected()
+
+    def _handle_fleet_state(self, frame_id: str, state: dict[str, Any]) -> None:
+        self.ota.handle_frame_state(frame_id, state)
+
+    def _handle_fleet_ota(self, frame_id: str, payload: bytes) -> None:
+        self.ota.handle_retained_ota(frame_id, payload)
+
+    def _handle_fleet_event(self, frame_id: str, event: dict[str, Any]) -> None:
+        self.ota.handle_frame_event(frame_id, event)
+
+    def _handle_fleet_install(self, frame_id: str, value: str) -> None:
+        self.ota.handle_install_command(frame_id, value)
 
     def _handle_frame_state(self, state: dict[str, Any]) -> None:
         prev_encoding = self.effective_encoding()
@@ -820,6 +856,7 @@ class PhotoFrameService:
                 "next_wake": next_wake,
             },
             "window": window_view,
+            "fleet_ota": self.ota.snapshot(),
         }
 
     # ---------------------------------------------------------------- background loop
@@ -867,10 +904,14 @@ class PhotoFrameService:
 
     async def _background_loop(self) -> None:
         assert self._stop_event is not None
-        # Initial sync & publish shortly after startup.
+        # Initial sync & publish + fleet firmware release check shortly after startup.
         await asyncio.to_thread(self.sync_sources, publish=True)
+        if self.config.ota_enabled:
+            await asyncio.to_thread(self.ota.check_releases)
         last_sync = time.monotonic()
+        last_ota_check = time.monotonic()
         sync_period = max(60, self.config.sync_interval_minutes * 60)
+        ota_period = max(300, self.config.ota_check_minutes * 60)
 
         while not self._stop_event.is_set():
             try:
@@ -879,10 +920,14 @@ class PhotoFrameService:
             except TimeoutError:
                 pass
             try:
-                if time.monotonic() - last_sync >= sync_period:
+                now_mono = time.monotonic()
+                if now_mono - last_sync >= sync_period:
                     await asyncio.to_thread(self.sync_sources, publish=True)
-                    last_sync = time.monotonic()
+                    last_sync = now_mono
                 else:
                     await asyncio.to_thread(self.check_scheduled_rotation)
+                if self.config.ota_enabled and now_mono - last_ota_check >= ota_period:
+                    await asyncio.to_thread(self.ota.check_releases)
+                    last_ota_check = now_mono
             except Exception as exc:
                 log.warning("Background loop tick failed: %s", exc)

@@ -69,6 +69,9 @@ class AppConfig:
     mqtt_username: str = ""
     mqtt_password: str = ""
     mqtt_discovery_prefix: str = "homeassistant"
+    ota_enabled: bool = True
+    ota_base_url: str = "https://elohmeier.github.io/reterm/flash"
+    ota_check_minutes: int = 30
     state_dir: Path = field(default_factory=lambda: Path("/state"))
     profile_path: Path | None = None
     bind_host: str = "0.0.0.0"
@@ -176,6 +179,9 @@ def load_config(
         "RETERM_PHOTOS_MQTT_PASSWORD": "mqtt_password",
         "RETERM_MQTT_PASSWORD": "mqtt_password",
         "RETERM_PHOTOS_MQTT_DISCOVERY_PREFIX": "mqtt_discovery_prefix",
+        "RETERM_PHOTOS_OTA_ENABLED": "ota_enabled",
+        "RETERM_PHOTOS_OTA_BASE_URL": "ota_base_url",
+        "RETERM_PHOTOS_OTA_CHECK_MINUTES": "ota_check_minutes",
         "RETERM_PHOTOS_STATE_DIR": "state_dir",
         "RETERM_STATE_DIR": "state_dir",
         "RETERM_PHOTOS_PROFILE_PATH": "profile_path",
@@ -235,6 +241,11 @@ def load_config(
         mqtt_password=str(raw.get("mqtt_password") or ""),
         mqtt_discovery_prefix=str(
             raw.get("mqtt_discovery_prefix") or defaults.mqtt_discovery_prefix
+        ),
+        ota_enabled=_parse_bool(raw.get("ota_enabled"), defaults.ota_enabled),
+        ota_base_url=str(raw.get("ota_base_url") or defaults.ota_base_url).rstrip("/"),
+        ota_check_minutes=max(
+            5, int(raw.get("ota_check_minutes") or defaults.ota_check_minutes)
         ),
         state_dir=Path(raw.get("state_dir") or defaults.state_dir),
         profile_path=Path(profile_raw) if profile_raw else None,
