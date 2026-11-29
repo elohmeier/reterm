@@ -112,6 +112,7 @@ constexpr uint32_t kDefaultWakeMinutes = 60;
 
 HaConfig g_haConfig;
 int g_batteryMv = -1;  // sampled once per boot, before any radio powers up
+Telemetry g_telemetry{};
 // True once this boot parked the panel controller. A second hibernate on an
 // already-sleeping controller stalls on BUSY timeouts, so guard against it.
 bool g_panelHibernated = false;
@@ -274,7 +275,7 @@ bool restoreSavedImage() {
 
 // Single-cell LiPo open-circuit voltage mapped to charge, linear between
 // curve points. Only an approximation: these boards have no fuel gauge.
-int batteryPercent(int millivolts) {
+int defaultBatteryPercent(int millivolts) {
   struct Point { int mv; int pct; };
   static constexpr Point curve[] = {{4200, 100}, {4060, 90}, {3980, 80},
                                     {3920, 70},  {3870, 60}, {3820, 50},
@@ -290,6 +291,11 @@ int batteryPercent(int millivolts) {
     }
   }
   return 0;
+}
+
+int boardBatteryPercent(int millivolts) {
+  return g_board ? g_board->batteryPercent(millivolts)
+                 : defaultBatteryPercent(millivolts);
 }
 
 const char *wakeReason() {
@@ -705,7 +711,27 @@ String dynamicStatusJson() {
   json += ",\"fw\":\"" RETERM_FW_VERSION "\",\"battery_mv\":";
   json += g_batteryMv;
   json += ",\"battery_pct\":";
-  json += batteryPercent(g_batteryMv);
+  json += boardBatteryPercent(g_batteryMv);
+  if (g_telemetry.hasCharger) {
+    json += ",\"usb\":";
+    json += g_telemetry.usbConnected ? "true" : "false";
+    json += ",\"charging\":";
+    json += g_telemetry.charging ? "true" : "false";
+    if (g_telemetry.chargeState) {
+      json += ",\"charge_state\":\"";
+      json += g_telemetry.chargeState;
+      json += "\"";
+    }
+  }
+  if (g_telemetry.hasEnv) {
+    char num[16];
+    snprintf(num, sizeof(num), "%.2f", g_telemetry.temperatureC);
+    json += ",\"temperature_c\":";
+    json += num;
+    snprintf(num, sizeof(num), "%.1f", g_telemetry.humidityPct);
+    json += ",\"humidity_pct\":";
+    json += num;
+  }
   json += ",\"rssi\":";
   json += WiFi.RSSI();
   json += ",\"wake\":\"";
@@ -1612,13 +1638,36 @@ String haDiscoveryPayload(const String &id) {
   sensor("next_wake", "Next wake", "timestamp", nullptr,
          "{{ value_json.next_wake_iso | default(None) }}", true);
 
-  JsonObject stale = components["stale"].to<JsonObject>();
-  stale["platform"] = "binary_sensor";
-  stale["unique_id"] = id + "_stale";
-  stale["name"] = "Image out of date";
-  stale["device_class"] = "problem";
-  stale["state_topic"] = mqttStateTopic;
-  stale["value_template"] = "{{ 'ON' if value_json.stale else 'OFF' }}";
+  const auto binarySensor = [&](const char *key, const char *name,
+                                const char *deviceClass,
+                                const char *valueTemplate, bool diagnostic) {
+    JsonObject component = components[key].to<JsonObject>();
+    component["platform"] = "binary_sensor";
+    component["unique_id"] = id + "_" + key;
+    component["name"] = name;
+    if (deviceClass) component["device_class"] = deviceClass;
+    component["state_topic"] = mqttStateTopic;
+    component["value_template"] = valueTemplate;
+    if (diagnostic) component["entity_category"] = "diagnostic";
+    const uint32_t expireAfter = discoveryExpireAfter();
+    if (expireAfter > 0) component["expire_after"] = expireAfter;
+  };
+  binarySensor("stale", "Image out of date", "problem",
+               "{{ 'ON' if value_json.stale else 'OFF' }}", false);
+  if (g_telemetry.hasCharger) {
+    binarySensor("charging", "Charging", "battery_charging",
+                 "{{ 'ON' if value_json.charging else 'OFF' }}", false);
+    binarySensor("usb_power", "USB power", "plug",
+                 "{{ 'ON' if value_json.usb else 'OFF' }}", true);
+    sensor("charge_state", "Charge state", nullptr, nullptr,
+           "{{ value_json.charge_state | default('unknown') }}", true);
+  }
+  if (g_telemetry.hasEnv) {
+    sensor("temperature", "Temperature", "temperature", "°C",
+           "{{ value_json.temperature_c }}", false);
+    sensor("humidity", "Humidity", "humidity", "%",
+           "{{ value_json.humidity_pct }}", false);
+  }
 
   JsonObject interval = components["wake_interval"].to<JsonObject>();
   interval["platform"] = "number";
@@ -2331,7 +2380,7 @@ bool runHaCheckin(bool allowSession) {
   syncClock();
 
   mqtt.setServer(g_haConfig.host.c_str(), g_haConfig.port);
-  mqtt.setBufferSize(4096);
+  mqtt.setBufferSize(6144);
   mqtt.setKeepAlive(60);
   mqtt.setCallback(onMqttMessage);
   auto tryMqttConnect = [&]() {
@@ -2477,6 +2526,10 @@ int Board::readBatteryMillivolts() {
   return int(sum / 8) * 2;
 }
 
+int Board::batteryPercent(int millivolts) const {
+  return defaultBatteryPercent(millivolts);
+}
+
 void mark(const char *name) {
   static bool started = false;  // the first mark of a boot opens it
   if (!started) {
@@ -2531,6 +2584,17 @@ void begin(Board &board) {
   g_batteryMv = board.readBatteryMillivolts();
   Serial.print("Battery mV = ");
   Serial.println(g_batteryMv);
+  g_telemetry = board.readTelemetry();
+  if (g_telemetry.hasCharger) {
+    Serial.printf("Charger: usb=%d charging=%d state=%s\n",
+                  g_telemetry.usbConnected ? 1 : 0,
+                  g_telemetry.charging ? 1 : 0,
+                  g_telemetry.chargeState ? g_telemetry.chargeState : "unknown");
+  }
+  if (g_telemetry.hasEnv) {
+    Serial.printf("Env: temp=%.2f C rh=%.1f %%\n", g_telemetry.temperatureC,
+                  g_telemetry.humidityPct);
+  }
   loadHaConfig();
   loadPanelState();
   // Without a broker there is no check-in to prove a new firmware healthy.
@@ -2657,7 +2721,7 @@ void notePageShown(size_t index) {
 Status status() {
   Status out{};
   out.batteryMv = g_batteryMv;
-  out.batteryPct = batteryPercent(g_batteryMv);
+  out.batteryPct = boardBatteryPercent(g_batteryMv);
   Preferences preferences;
   if (preferences.begin(kStatusPrefsNamespace, true)) {
     out.lastCheckin = rtcHasCheckinStatus ? rtcLastCheckin

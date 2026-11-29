@@ -12,16 +12,18 @@
 
 #define DBG Serial
 
-// T133A01 register constants and init data (from Seeed_GFX T133A01_Defines.h)
+// T133A01 register constants and init data (from Seeed_GFX T133A01_Defines.h,
+// synced through commit ffe060bd).
 static const uint8_t PSR_V[]   = {0xDF, 0x69};
 static const uint8_t PWR_V[]   = {0x0F, 0x00, 0x28, 0x2C, 0x28, 0x38};
 static const uint8_t POF_V[]   = {0x00};
-static const uint8_t DRF_V[]   = {0x01};
+static const uint8_t DRF_V[]   = {0x00};
 static const uint8_t CDI_V[]   = {0x37};
 static const uint8_t TRES_V[]  = {0x04, 0xB0, 0x03, 0x20};
 static const uint8_t AMV_V[]   = {0x01, 0x00};
 static const uint8_t CCSET_CUR[] = {0x01};
 static const uint8_t PWS_V[]  = {0x22};
+static const uint8_t PLL_V[]  = {0x08};
 static const uint8_t DCDC_V[] = {0x44, 0x54, 0x00};
 static const uint8_t BTST_P_V[] = {0xE0, 0x20};
 static const uint8_t BTST_N_V[] = {0xE0, 0x20};
@@ -43,6 +45,7 @@ static const uint8_t rb1[] = {0x02};
 #define R06_BTST_P 0x06
 #define R10_DTM   0x10
 #define R12_DRF   0x12
+#define R30_PLL   0x30
 #define R50_CDI   0x50
 #define R61_TRES  0x61
 #define RA5_DCDC  0xA5
@@ -279,57 +282,44 @@ void GxEPD2_T133A01_1200x1600::_InitDisplay()
 
   // 0x74: undocumented config → main CS only
   _sendCmdDataCS0(0x74, r74, sizeof(r74));
-  delay(10);
 
   // 0xF0: undocumented config → both chips
   _sendCmdDataBoth(0xF0, rf0, sizeof(rf0));
-  delay(10);
 
   // PSR (Panel Setting) → both
   _sendCmdDataBoth(R00_PSR, PSR_V, sizeof(PSR_V));
-  delay(10);
+
+  // PLL (clock control, added in Seeed_GFX ffe060bd) → both
+  _sendCmdDataBoth(R30_PLL, PLL_V, sizeof(PLL_V));
 
   // DCDC → main CS only
   _sendCmdDataCS0(RA5_DCDC, DCDC_V, sizeof(DCDC_V));
-  delay(10);
 
   // CDI (VCOM and data interval) → both
   _sendCmdDataBoth(R50_CDI, CDI_V, sizeof(CDI_V));
-  delay(10);
 
   // 0x60 (Gate/Source timing) → both
   _sendCmdDataBoth(0x60, r60, sizeof(r60));
-  delay(10);
 
   // 0x86 → both
   _sendCmdDataBoth(0x86, r86, sizeof(r86));
-  delay(10);
 
   // PWS (Power Saving) → both
   _sendCmdDataBoth(RE3_PWS, PWS_V, sizeof(PWS_V));
-  delay(10);
 
   // TRES (Resolution) → both
   _sendCmdDataBoth(R61_TRES, TRES_V, sizeof(TRES_V));
-  delay(10);
 
   // PWR (Power Setting) → main CS only
   _sendCmdDataCS0(R01_PWR, PWR_V, sizeof(PWR_V));
-  delay(10);
 
   // Boost timing parameters → main CS only
   _sendCmdDataCS0(0xB6, rb6, sizeof(rb6));
-  delay(10);
   _sendCmdDataCS0(R06_BTST_P, BTST_P_V, sizeof(BTST_P_V));
-  delay(10);
   _sendCmdDataCS0(0xB7, rb7, sizeof(rb7));
-  delay(10);
   _sendCmdDataCS0(R05_BTST_N, BTST_N_V, sizeof(BTST_N_V));
-  delay(10);
   _sendCmdDataCS0(0xB0, rb0, sizeof(rb0));
-  delay(10);
   _sendCmdDataCS0(0xB1, rb1, sizeof(rb1));
-  delay(10);
 
   _init_display_done = true;
   _initial_write = false;
@@ -658,6 +648,9 @@ void GxEPD2_T133A01_1200x1600::refresh(bool partial_update_mode)
   delay(30);
 
   _power_is_on = false;
+  // POF disarms the panel's analog booster; force a clean reset + init
+  // sequence before any subsequent refresh in the same boot.
+  _init_display_done = false;
 
   if (_diag_enabled) {
     unsigned long dt = millis() - t0;
@@ -682,6 +675,8 @@ void GxEPD2_T133A01_1200x1600::hibernate()
   if (_rst >= 0) {
     uint8_t sleep_val = 0xA5;
     _sendCmdDataBoth(0x07, &sleep_val, 1);
+    delay(1);
+    _checkBusy("DSLP", 500);
     _hibernating = true;
     _init_display_done = false;
   }

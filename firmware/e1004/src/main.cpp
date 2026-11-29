@@ -22,12 +22,36 @@ constexpr int kCs1 = 2;
 constexpr int kReset = 38;
 constexpr int kBusy = 13;
 constexpr int kEnable = 12;
+constexpr int kSdEnPin = 16;
+constexpr int kBatEnPin = 21;
+constexpr int kLedPin = 48;
+// Onboard I2C0 carries the SY6974B charger PMIC (0x6B) and SHT40 T/RH sensor
+// (0x44); kept on Wire1 so it stays isolated from the IQS323 on Wire (39/40).
+constexpr int kSensorSda = 19;
+constexpr int kSensorScl = 20;
+constexpr uint8_t kPmicAddress = 0x6B;
+constexpr uint8_t kSht40Address = 0x44;
 // The three E1004 capacitive controls are channels of an IQS323. Its shared
 // active-low RDY/interrupt output is wired to ESP32-S3 GPIO 3.
 constexpr gpio_num_t kButton = GPIO_NUM_3;
 constexpr int kTouchSda = 39;
 constexpr int kTouchScl = 40;
 constexpr uint8_t kTouchAddress = 0x44;
+// Measured 0..100% battery discharge curve (mV) from Seeed SenseCraft HMI
+// (reterminal_e1004/config.h). Index is state of charge in percent.
+constexpr uint16_t kBatteryCurveMv[101] = {
+    3090, 3092, 3181, 3245, 3292, 3320, 3337, 3351, 3361, 3369,
+    3377, 3384, 3392, 3402, 3411, 3421, 3430, 3438, 3447, 3454,
+    3461, 3468, 3475, 3481, 3486, 3492, 3497, 3502, 3506, 3511,
+    3515, 3519, 3523, 3527, 3531, 3535, 3539, 3542, 3546, 3550,
+    3554, 3558, 3562, 3566, 3570, 3575, 3579, 3585, 3590, 3595,
+    3601, 3607, 3613, 3620, 3627, 3634, 3643, 3651, 3660, 3670,
+    3680, 3691, 3701, 3712, 3723, 3733, 3744, 3753, 3763, 3772,
+    3781, 3790, 3798, 3807, 3814, 3822, 3831, 3841, 3851, 3861,
+    3871, 3881, 3891, 3900, 3909, 3916, 3924, 3931, 3938, 3945,
+    3955, 3965, 3976, 3987, 3998, 4010, 4022, 4034, 4047, 4061,
+    4113,
+};
 // IQS323 register 0x10 (SYSTEM_STATUS, 2 bytes): byte 1 carries per-channel
 // proximity (bits 0/2/4) and touch (bits 1/3/5) flags for CH0/CH1/CH2.
 constexpr uint8_t kTouchCh0ProxMask = 1u << 0;
@@ -49,10 +73,14 @@ bool g_wifiResetHold = false;
 
 void ensureDisplayInit() {
   if (g_displayReady) return;
-  // Release the deep-sleep latch on the panel rail before display.init()
-  // drives it high again.
+  // Release deep-sleep pad holds on the panel rail and control lines before
+  // display.init() drives them again.
   gpio_deep_sleep_hold_dis();
   gpio_hold_dis(gpio_num_t(kEnable));
+  gpio_hold_dis(gpio_num_t(kCs));
+  gpio_hold_dis(gpio_num_t(kCs1));
+  gpio_hold_dis(gpio_num_t(kDc));
+  gpio_hold_dis(gpio_num_t(kReset));
   g_panelPowerReleased = true;
   if (!g_spiReady) {
     epaperSpi.begin(kSck, kMiso, kMosi, -1);
@@ -63,6 +91,80 @@ void ensureDisplayInit() {
   display.init(0);
   display.setRotation(0);
   g_displayReady = true;
+}
+
+uint8_t sht40Crc8(uint8_t msb, uint8_t lsb) {
+  uint8_t crc = 0xFF;
+  const uint8_t bytes[2] = {msb, lsb};
+  for (uint8_t b : bytes) {
+    crc ^= b;
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 0x80) ? uint8_t((crc << 1) ^ 0x31) : uint8_t(crc << 1);
+    }
+  }
+  return crc;
+}
+
+int e1004BatteryPercent(int millivolts) {
+  if (millivolts <= int(kBatteryCurveMv[0])) return 0;
+  if (millivolts >= int(kBatteryCurveMv[100])) return 100;
+  for (int pct = 0; pct < 100; ++pct) {
+    const int lo = int(kBatteryCurveMv[pct]);
+    const int hi = int(kBatteryCurveMv[pct + 1]);
+    if (millivolts >= lo && millivolts <= hi) {
+      if (hi == lo) return pct + 1;
+      // Round to nearest integer percent within the 1% bracket.
+      return pct + ((millivolts - lo) * 2 >= (hi - lo) ? 1 : 0);
+    }
+  }
+  return 100;
+}
+
+reterm::Telemetry readBoardTelemetry() {
+  reterm::Telemetry out{};
+  Wire1.begin(kSensorSda, kSensorScl, 100000);
+
+  // SY6974B REG08 (STAT0): bit 2 = PG_STAT (USB power good),
+  // bits 4:3 = CHRG_STAT (0=not_charging, 1=pre_charge, 2=fast_charge, 3=done).
+  Wire1.beginTransmission(kPmicAddress);
+  Wire1.write(0x08);
+  if (Wire1.endTransmission(false) == 0 &&
+      Wire1.requestFrom(kPmicAddress, uint8_t(1)) == 1) {
+    const uint8_t stat0 = Wire1.read();
+    const uint8_t chrg = (stat0 >> 3) & 0x03;
+    static constexpr const char *kStates[4] = {
+        "not_charging", "pre_charge", "fast_charge", "done"};
+    out.hasCharger = true;
+    out.usbConnected = (stat0 & (1u << 2)) != 0;
+    out.charging = (chrg == 1 || chrg == 2);
+    out.chargeState = kStates[chrg];
+  }
+
+  // SHT40 high-precision single-shot measurement (0xFD). The sensor returns to
+  // ~0.4 uA idle automatically after returning the 6-byte reading.
+  Wire1.beginTransmission(kSht40Address);
+  Wire1.write(0xFD);
+  if (Wire1.endTransmission() == 0) {
+    delay(10);
+    if (Wire1.requestFrom(kSht40Address, uint8_t(6)) == 6) {
+      uint8_t buf[6];
+      for (int i = 0; i < 6; ++i) buf[i] = Wire1.read();
+      if (sht40Crc8(buf[0], buf[1]) == buf[2] &&
+          sht40Crc8(buf[3], buf[4]) == buf[5]) {
+        const uint16_t rawT = (uint16_t(buf[0]) << 8) | buf[1];
+        const uint16_t rawRh = (uint16_t(buf[3]) << 8) | buf[4];
+        out.hasEnv = true;
+        out.temperatureC = -45.0f + 175.0f * (float(rawT) / 65535.0f);
+        float rh = -6.0f + 125.0f * (float(rawRh) / 65535.0f);
+        if (rh < 0.0f) rh = 0.0f;
+        if (rh > 100.0f) rh = 100.0f;
+        out.humidityPct = rh;
+      }
+    }
+  }
+
+  Wire1.end();
+  return out;
 }
 
 bool openTouchWindow() {
@@ -209,6 +311,12 @@ class E1004Board final : public reterm::Board {
   }
   bool supportsR6Pack() const override { return true; }
   uint32_t returnHomeSeconds() const override { return 0; }
+  int batteryPercent(int millivolts) const override {
+    return e1004BatteryPercent(millivolts);
+  }
+  reterm::Telemetry readTelemetry() const override {
+    return readBoardTelemetry();
+  }
   void writeRow(const uint8_t *row, int16_t y) override {
     ensureDisplayInit();
     display.epd2.writeNative(row, nullptr, 0, y, 1200, 1);
@@ -240,24 +348,39 @@ class E1004Board final : public reterm::Board {
     pinMode(kButton, INPUT_PULLUP);
     prepareTouchWake();
     esp_sleep_enable_ext0_wakeup(kButton, 0);
+
+    // Park peripheral load switches and LED LOW and latch them through deep
+    // sleep so nothing floats or leaks once the digital IO domain powers down.
+    const int quietPins[] = {kBatEnPin, kLedPin, kSdEnPin};
+    for (int pin : quietPins) {
+      gpio_hold_dis(gpio_num_t(pin));
+      pinMode(pin, OUTPUT);
+      digitalWrite(pin, LOW);
+      gpio_hold_en(gpio_num_t(pin));
+    }
+
     // The bistable panel keeps its image unpowered, but its rail otherwise
-    // stays energized through deep sleep. Cut it and latch the pin low; the
-    // other panel lines float in deep sleep, so nothing backfeeds the rail.
-    // On sleep wakes that never initialized the panel, keep the existing hold
-    // undisturbed so the rail never glitches.
+    // stays energized through deep sleep. Drive panel-facing control lines LOW
+    // before cutting VDD so they cannot back-feed through ESD diodes once the
+    // rail collapses, then latch all five pins LOW. On sleep wakes that never
+    // initialized the panel, keep the existing holds undisturbed.
     if (g_displayReady) {
       display.hibernate();
       g_displayReady = false;
     }
     if (g_panelPowerReleased) {
-      digitalWrite(kEnable, LOW);
+      const int panelSignals[] = {kCs, kCs1, kDc, kReset};
+      for (int pin : panelSignals) {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, LOW);
+      }
+      delay(50);
       pinMode(kEnable, OUTPUT);
       digitalWrite(kEnable, LOW);
       gpio_hold_en(gpio_num_t(kEnable));
-      gpio_deep_sleep_hold_en();
-    } else {
-      gpio_deep_sleep_hold_en();
+      for (int pin : panelSignals) gpio_hold_en(gpio_num_t(pin));
     }
+    gpio_deep_sleep_hold_en();
   }
 };
 
@@ -347,6 +470,9 @@ void handleTouchWake(bool touchOk, const uint8_t touchStatus[2],
 void setup() {
   const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
   g_panelPowerReleased = (wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED);
+  // Release the battery divider enable hold before reterm::begin() samples VBAT
+  // (keep the panel holds untouched unless ensureDisplayInit() runs).
+  gpio_hold_dis(gpio_num_t(kBatEnPin));
 
   Wire.begin(kTouchSda, kTouchScl);
   Wire.setClock(100000);

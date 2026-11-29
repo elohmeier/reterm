@@ -33,6 +33,18 @@ struct Geometry {
 // What the board's menu wants after it closes.
 enum class MenuAction { Sleep, UploadSession };
 
+// Optional board-level sensor/PMIC telemetry sampled once per boot before
+// Wi-Fi powers up. Boards without these peripherals leave the flags false.
+struct Telemetry {
+  bool hasCharger = false;
+  bool usbConnected = false;
+  bool charging = false;
+  const char *chargeState = nullptr;  // not_charging | pre_charge | fast_charge | done
+  bool hasEnv = false;
+  float temperatureC = 0.0f;
+  float humidityPct = 0.0f;
+};
+
 class Board {
  public:
   virtual ~Board() = default;
@@ -95,6 +107,11 @@ class Board {
   // Samples battery voltage in millivolts before any radio powers up. Default
   // reads the 1:2 VBAT divider on GPIO1 gated by GPIO21.
   virtual int readBatteryMillivolts();
+  // Maps battery millivolts to 0..100%. Boards with a measured discharge curve
+  // override this; default uses a generic single-cell LiPo curve.
+  virtual int batteryPercent(int millivolts) const;
+  // Samples optional onboard charger/environment sensors once per boot.
+  virtual Telemetry readTelemetry() const { return {}; }
 
   // True when this boot was caused by the board's wake control.
   virtual bool wokeByButton() const = 0;
