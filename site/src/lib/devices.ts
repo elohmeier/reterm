@@ -82,6 +82,7 @@ export type InkingId =
   | 'floyd'
   | 'atkinson'
   | 'jarvis'
+  | 'grain'
   | 'bayer'
   | 'bayer4'
   | 'bayer2'
@@ -123,6 +124,7 @@ export const INKINGS: { id: InkingId; label: string; detail: string }[] = [
   { id: 'floyd', label: 'Classic', detail: 'Floyd–Steinberg' },
   { id: 'atkinson', label: 'Retro', detail: 'Atkinson' },
   { id: 'jarvis', label: 'Smooth', detail: 'Jarvis' },
+  { id: 'grain', label: 'Grain', detail: '3-ink blue noise' },
   { id: 'bayer', label: 'Print', detail: 'Bayer 8×8' },
   { id: 'bayer4', label: 'Arcade', detail: 'Bayer 4×4' },
   { id: 'bayer2', label: 'Pixel', detail: 'Bayer 2×2' },

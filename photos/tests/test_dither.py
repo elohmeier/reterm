@@ -22,7 +22,7 @@ def _gradient_image(width: int, height: int) -> Image.Image:
     return Image.fromarray(np.stack([r, g, b], axis=-1), mode="RGB")
 
 
-@pytest.mark.parametrize("preset", ["natural", "vivid", "atkinson"])
+@pytest.mark.parametrize("preset", ["natural", "vivid", "film", "grain", "atkinson"])
 def test_presets_produce_valid_indices(preset: str):
     palette = load_palette("e1004")
     img = _gradient_image(180, 240)
@@ -33,6 +33,18 @@ def test_presets_produce_valid_indices(preset: str):
     assert int(indices.max()) <= 5
     # Gradient should exercise multiple pigments (not collapse to black/white).
     assert len(np.unique(indices)) >= 5
+
+
+def test_grain_preset_handles_monochrome_and_neutral_grays():
+    e1001 = load_palette("e1001")
+    e1004 = load_palette("e1004")
+    gray = Image.new("RGB", (96, 96), (128, 128, 128))
+    bw = dither_image(gray, e1001, preset_name="grain")
+    assert set(np.unique(bw).tolist()) == {0, 1}
+    # Mid-gray on E1004 should mix black and white cleanly without heavy color cast.
+    c6 = dither_image(gray, e1004, preset_name="grain")
+    counts = np.bincount(c6.ravel(), minlength=6) / c6.size
+    assert counts[0] + counts[1] > 0.75
 
 
 def test_c_accelerator_matches_python_fallback():

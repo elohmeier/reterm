@@ -187,7 +187,7 @@ def build_ha_discovery_messages(
         (
             "dither_preset",
             "Dither preset",
-            ["natural", "vivid", "atkinson"],
+            ["natural", "vivid", "film", "grain", "atkinson"],
             "mdi:palette",
         ),
         (
