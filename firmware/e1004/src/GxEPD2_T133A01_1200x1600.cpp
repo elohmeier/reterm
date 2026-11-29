@@ -4,7 +4,10 @@
 #include "GxEPD2_T133A01_1200x1600.h"
 
 #if defined(ESP32)
+#include <WiFi.h>
+#include <driver/gpio.h>
 #include <esp_heap_caps.h>
+#include <esp_sleep.h>
 #endif
 
 #define DBG Serial
@@ -78,13 +81,28 @@ GxEPD2_T133A01_1200x1600::GxEPD2_T133A01_1200x1600(
 {
 }
 
+// 256-entry lookup table mapping a packed 4bpp GxEPD2 byte directly to its
+// T133A01 native byte in one DRAM lookup.
+static uint8_t kNativeByteLut[256];
+static bool kNativeByteLutReady = false;
+
+static void initNativeByteLut()
+{
+  if (kNativeByteLutReady) return;
+  for (int b = 0; b < 256; ++b) {
+    uint8_t hi = (b >> 4) & 0x07;
+    uint8_t lo = b & 0x07;
+    kNativeByteLut[b] = (_native_map[hi] << 4) | _native_map[lo];
+  }
+  kNativeByteLutReady = true;
+}
+
 // ---- helpers ----
 
 uint8_t GxEPD2_T133A01_1200x1600::_convert_to_native(uint8_t data)
 {
-  uint8_t hi = (data >> 4) & 0x07;
-  uint8_t lo = data & 0x07;
-  return (_native_map[hi] << 4) | _native_map[lo];
+  initNativeByteLut();
+  return kNativeByteLut[data];
 }
 
 // Send a command + data sequence to BOTH chips simultaneously.
@@ -128,6 +146,40 @@ void GxEPD2_T133A01_1200x1600::_checkBusy(const char* tag, uint32_t timeout_ms)
   }
   unsigned long t_start = millis();
   uint32_t polls = 0;
+
+#if defined(ESP32)
+  // During the 30-40 s 7-color DRF refresh, park the ESP32 in light sleep
+  // whenever Wi-Fi is off and wake on BUSY rising high (with a timer safety
+  // cap). When Wi-Fi is active (e.g. QR upload screens), fall back to polling.
+  if (timeout_ms > 5000 && WiFi.getMode() == WIFI_OFF) {
+    delay(50);  // let the controller assert BUSY low after DRF
+    if (digitalRead(_busy) == LOW) {
+      unsigned long elapsed = millis() - t_start;
+      if (elapsed < timeout_ms) {
+        uint32_t remainingMs = timeout_ms - elapsed;
+        gpio_wakeup_enable(gpio_num_t(_busy), GPIO_INTR_HIGH_LEVEL);
+        esp_sleep_enable_gpio_wakeup();
+        esp_sleep_enable_timer_wakeup(uint64_t(remainingMs) * 1000ULL);
+        DBG.flush();
+        esp_light_sleep_start();
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+        gpio_wakeup_disable(gpio_num_t(_busy));
+      }
+    }
+    if (digitalRead(_busy) == HIGH) {
+      if (_diag_enabled) {
+        unsigned long dt = millis() - t_start;
+        DBG.print(F("[T133A01] busy["));
+        DBG.print(tag);
+        DBG.print(F("] light-sleep ms="));
+        DBG.println(dt);
+      }
+      return;
+    }
+  }
+#endif
+
   while (true) {
     delay(10);
     polls++;
@@ -195,12 +247,8 @@ void GxEPD2_T133A01_1200x1600::init(uint32_t serial_diag_bitrate,
   _init_display_done = false;
   _reset_duration = reset_duration;
 
-  // Force diagnostics on while bringing the panel up.  Comment this out
-  // once everything works to silence per-refresh log lines.
-  _diag_enabled = true;
-  if (serial_diag_bitrate > 0) {
-    _diag_enabled = true;
-  }
+  _diag_enabled = (serial_diag_bitrate > 0);
+  initNativeByteLut();
 
   // Pin setup (from T133A01_Init.h)
   if (_cs >= 0) { pinMode(_cs, OUTPUT); digitalWrite(_cs, HIGH); }
@@ -336,6 +384,15 @@ void GxEPD2_T133A01_1200x1600::writeNative(const uint8_t* data1, const uint8_t* 
 {
   if (!data1) return;
   _allocFrameBuffer();
+  if (x == 0 && w == WIDTH && !invert && !mirror_y && !pgm) {
+    for (int16_t row = 0; row < h; row++) {
+      int16_t dst_y = y + row;
+      if (dst_y < 0 || dst_y >= HEIGHT) continue;
+      memcpy(_frame_buf + uint32_t(dst_y) * BYTES_PER_ROW,
+             data1 + uint32_t(row) * BYTES_PER_ROW, BYTES_PER_ROW);
+    }
+    return;
+  }
   uint32_t wb = (w + 1) / 2;
   for (int16_t row = 0; row < h; row++) {
     int16_t dst_y = y + row;
@@ -520,6 +577,9 @@ void GxEPD2_T133A01_1200x1600::_sendFrameToDisplay()
   _checkBusy("CCSET", 1000);
   delay(10);
 
+  initNativeByteLut();
+  uint8_t lineBuf[HALF_W_BYTES];
+
   // ------ Chip 0 (master, CS): LEFT half of each row ------
   // (CS toggling outside the SPI transaction, mirroring Seeed_GFX)
   digitalWrite(_cs1, HIGH);              // slave NOT selected
@@ -531,9 +591,10 @@ void GxEPD2_T133A01_1200x1600::_sendFrameToDisplay()
   for (uint16_t row = 0; row < HEIGHT; row++) {
     const uint8_t* rp = _frame_buf + uint32_t(row) * BYTES_PER_ROW;
     for (uint16_t col = 0; col < HALF_W_BYTES; col++) {
-      _pSPIx->transfer(_convert_to_native(rp[col]));
-      bytes_chip0++;
+      lineBuf[col] = kNativeByteLut[rp[col]];
     }
+    _pSPIx->writeBytes(lineBuf, HALF_W_BYTES);
+    bytes_chip0 += HALF_W_BYTES;
     if ((row & 0x3F) == 0) yield();
   }
   _pSPIx->endTransaction();
@@ -554,11 +615,12 @@ void GxEPD2_T133A01_1200x1600::_sendFrameToDisplay()
   _pSPIx->transfer(R10_DTM);
   if (_dc >= 0) digitalWrite(_dc, HIGH);
   for (uint16_t row = 0; row < HEIGHT; row++) {
-    const uint8_t* rp = _frame_buf + uint32_t(row) * BYTES_PER_ROW;
-    for (uint16_t col = HALF_W_BYTES; col < BYTES_PER_ROW; col++) {
-      _pSPIx->transfer(_convert_to_native(rp[col]));
-      bytes_chip1++;
+    const uint8_t* rp = _frame_buf + uint32_t(row) * BYTES_PER_ROW + HALF_W_BYTES;
+    for (uint16_t col = 0; col < HALF_W_BYTES; col++) {
+      lineBuf[col] = kNativeByteLut[rp[col]];
     }
+    _pSPIx->writeBytes(lineBuf, HALF_W_BYTES);
+    bytes_chip1 += HALF_W_BYTES;
     if ((row & 0x3F) == 0) yield();
   }
   _pSPIx->endTransaction();

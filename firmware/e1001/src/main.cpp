@@ -10,7 +10,7 @@
 #include <GxEPD2_BW.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
-#include <SPIFFS.h>
+#include <LittleFS.h>
 #include <WiFi.h>
 #include <driver/rtc_io.h>
 #include <esp_random.h>
@@ -1155,10 +1155,9 @@ void agePet(PetState &pet, uint32_t minutes) {
 // FNV-1a over the saved image; the lib owns these paths, but reading them is
 // safe and lets wall mode notice when a new photo arrived.
 uint32_t savedImageChecksum() {
-  if (!SPIFFS.begin(true)) return 0;
-  const char *path = SPIFFS.exists("/current-image.bin") ? "/current-image.bin"
-                                                         : "/previous-image.bin";
-  File file = SPIFFS.open(path, FILE_READ);
+  if (!LittleFS.begin(true, "/littlefs", 10, "spiffs")) return 0;
+  const String path = reterm::activeImagePath();
+  File file = LittleFS.open(path, FILE_READ);
   if (!file) return 0;
   uint32_t hash = 2166136261u;
   uint8_t buffer[256];
@@ -1174,10 +1173,9 @@ uint32_t savedImageChecksum() {
 // Board-side variant of the lib's restore: repaints the saved photo without
 // hibernating (run()'s no-command path parks the panel afterwards).
 bool restoreSavedPhoto() {
-  if (!SPIFFS.begin(true)) return false;
-  const char *path = SPIFFS.exists("/current-image.bin") ? "/current-image.bin"
-                                                         : "/previous-image.bin";
-  File file = SPIFFS.open(path, FILE_READ);
+  if (!LittleFS.begin(true, "/littlefs", 10, "spiffs")) return false;
+  const String path = reterm::activeImagePath();
+  File file = LittleFS.open(path, FILE_READ);
   if (!file || file.size() != size_t(48000)) {
     if (file) file.close();
     return false;
@@ -2518,11 +2516,9 @@ class E1001Board final : public reterm::Board {
                  bool show) override {
     if (h <= 0 || w <= 0 || y < 0 || y + h > 480 || x < 0 || x + w > 800)
       return false;
-    if (!SPIFFS.begin(true)) return false;
-    const char *path = SPIFFS.exists("/current-image.bin")
-                           ? "/current-image.bin"
-                           : "/previous-image.bin";
-    File file = SPIFFS.open(path, FILE_READ);
+    if (!LittleFS.begin(true, "/littlefs", 10, "spiffs")) return false;
+    const String path = reterm::activeImagePath();
+    File file = LittleFS.open(path, FILE_READ);
     if (!file || file.size() != size_t(48000)) {
       if (file) file.close();
       return false;
@@ -2644,14 +2640,15 @@ void setup() {
   display.setRotation(0);
 
   for (int pin : kButtonPins) pinMode(pin, INPUT_PULLUP);
-  // Board-side hooks run before the shared runtime: a timer wake ages the
-  // tamagotchi (and repaints its wall screen), a white-button wake opens the
-  // arcade, and the green wake is classified by hold length. All paths fall
-  // through into run(), which sees the flags via wokeByButton() /
+  // The runtime first: LittleFS, active image path, views, status, and
+  // check-ins are used from here on.
+  reterm::begin(board);
+  // Board-side hooks run before run(): a timer wake ages the tamagotchi (and
+  // repaints its wall screen), a white-button wake opens the arcade, and the
+  // green wake is classified by hold length. All paths fall through into
+  // run(), which sees the flags via wokeByButton() /
   // wakeHoldRequestsWifiReset() and otherwise takes its normal course.
   if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) petTimerTick();
-  // The runtime first: views, status, and check-ins are used from here on.
-  reterm::begin(board);
   if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
     // A white button flips the view: left back, right forward.
     const uint64_t woke = esp_sleep_get_ext1_wakeup_status();

@@ -3,9 +3,9 @@
 #include <ArduinoJson.h>
 #include <DNSServer.h>
 #include <HTTPClient.h>
+#include <LittleFS.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
-#include <SPIFFS.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -36,7 +36,6 @@ constexpr char kPendingImagePath[] = "/pending-image.bin";
 constexpr char kPagesPrefsNamespace[] = "reterm-pages";
 constexpr char kPhotoPath[] = "/photo.bin";
 constexpr size_t kMaxPages = 8;
-constexpr uint32_t kReturnHomeSeconds = 15 * 60;  // another view stays this long
 
 struct Page {
   String name;
@@ -47,6 +46,48 @@ std::vector<Page> g_pages;
 RTC_DATA_ATTR int8_t rtcShownPage = -1;      // index into the page list
 RTC_DATA_ATTR uint32_t rtcPageShownAt = 0;   // epoch of the last flip
 bool copyFile(const char *from, const char *to);
+String pagePath(const String &name);
+void clearWifiCache();
+uint32_t fnv1a(const String &text);
+
+// Shared 4 KB I/O buffer for main-task HTTP downloads, LittleFS streaming, and
+// OTA writes. Not touched by the Core 1 upload-http task.
+uint8_t g_ioBuf[4096];
+
+// r6pack decoder: each byte encodes 3 horizontal 6-color pixels
+// (p0 * 36 + p1 * 6 + p2); values >= 216 clamp to (0, 0, 0).
+uint8_t g_r6Lut[256][3];
+bool g_r6LutReady = false;
+
+void initR6Lut() {
+  if (g_r6LutReady) return;
+  for (int v = 0; v < 216; ++v) {
+    g_r6Lut[v][0] = uint8_t(v / 36);
+    g_r6Lut[v][1] = uint8_t((v / 6) % 6);
+    g_r6Lut[v][2] = uint8_t(v % 6);
+  }
+  for (int v = 216; v < 256; ++v) {
+    g_r6Lut[v][0] = 0;
+    g_r6Lut[v][1] = 0;
+    g_r6Lut[v][2] = 0;
+  }
+  g_r6LutReady = true;
+}
+
+void decodeR6Row(const uint8_t *r6Row, uint8_t *rawRow, int16_t width) {
+  initR6Lut();
+  // 2 r6pack bytes = 6 pixels = 3 packed 4bpp bytes.
+  const size_t pairs = size_t(width) / 6;
+  for (size_t i = 0; i < pairs; ++i) {
+    const uint8_t *a = g_r6Lut[r6Row[i * 2]];
+    const uint8_t *b = g_r6Lut[r6Row[i * 2 + 1]];
+    rawRow[i * 3] = uint8_t((a[0] << 4) | a[1]);
+    rawRow[i * 3 + 1] = uint8_t((a[2] << 4) | b[0]);
+    rawRow[i * 3 + 2] = uint8_t((b[1] << 4) | b[2]);
+  }
+}
+
+enum class StoredFormat { Invalid, Raw, R6Pack };
 
 // Both boards route VBAT through a 1:2 divider on GPIO1 (ADC1) gated by a
 // load switch on GPIO21, so the divider only draws current while sampling.
@@ -120,19 +161,79 @@ const char kLocalUploader[] PROGMEM = R"HTML(<!doctype html>
 <script src="https://elohmeier.github.io/reterm/device-boot.js?v=5"
 onerror="document.getElementById('app').textContent='Could not fetch the editor from the internet. Give this phone internet access, then reload.'"></script>)HTML";
 
-void notePanelImage(bool fromServer, const String &sha256, uint32_t issued);
+void notePanelImage(bool fromServer, const String &sha256, uint32_t issued,
+                    const String &activePath = kSavedImagePath);
 void notePanelRestored();
+
+StoredFormat detectStoredFormat(size_t bytes) {
+  if (bytes == g_geometry.imageBytes()) return StoredFormat::Raw;
+  if (g_board && g_board->supportsR6Pack() && (g_geometry.width % 6) == 0 &&
+      bytes == g_geometry.r6packBytes()) {
+    return StoredFormat::R6Pack;
+  }
+  return StoredFormat::Invalid;
+}
+
+bool expectedBytesForEncoding(const String &encoding, size_t &outBytes) {
+  if (encoding.isEmpty() || encoding == "raw") {
+    outBytes = g_geometry.imageBytes();
+    return true;
+  }
+  if (encoding == "r6pack" && g_board && g_board->supportsR6Pack() &&
+      (g_geometry.width % 6) == 0) {
+    outBytes = g_geometry.r6packBytes();
+    return true;
+  }
+  return false;
+}
+
+bool streamFileToBoard(const char *path) {
+  if (!imageStorageReady) return false;
+  File file = LittleFS.open(path, FILE_READ);
+  if (!file) return false;
+  const StoredFormat fmt = detectStoredFormat(file.size());
+  if (fmt == StoredFormat::Invalid) {
+    file.close();
+    return false;
+  }
+  const size_t srcRowBytes =
+      (fmt == StoredFormat::R6Pack) ? g_geometry.r6packRowBytes()
+                                    : g_geometry.rowBytes;
+  const int16_t rowsPerChunk =
+      max<int16_t>(1, int16_t(sizeof(g_ioBuf) / srcRowBytes));
+  int16_t y = 0;
+  bool ok = true;
+  while (y < g_geometry.height && ok) {
+    const int16_t batch = min<int16_t>(rowsPerChunk, g_geometry.height - y);
+    const size_t want = size_t(batch) * srcRowBytes;
+    if (file.read(g_ioBuf, want) != want) {
+      ok = false;
+      break;
+    }
+    for (int16_t r = 0; r < batch; ++r) {
+      const uint8_t *src = g_ioBuf + size_t(r) * srcRowBytes;
+      if (fmt == StoredFormat::R6Pack) {
+        decodeR6Row(src, mainRow, g_geometry.width);
+        g_board->writeRow(mainRow, y++);
+      } else {
+        g_board->writeRow(src, y++);
+      }
+    }
+  }
+  file.close();
+  return ok;
+}
 
 void abortPendingImage() {
   if (pendingImage) pendingImage.close();
-  if (imageStorageReady && SPIFFS.exists(kPendingImagePath))
-    SPIFFS.remove(kPendingImagePath);
+  if (imageStorageReady && LittleFS.exists(kPendingImagePath))
+    LittleFS.remove(kPendingImagePath);
 }
 
 bool beginPendingImage() {
   if (!imageStorageReady) return false;
   abortPendingImage();
-  pendingImage = SPIFFS.open(kPendingImagePath, FILE_WRITE);
+  pendingImage = LittleFS.open(kPendingImagePath, FILE_WRITE);
   return bool(pendingImage);
 }
 
@@ -141,61 +242,34 @@ bool commitPendingImage() {
   pendingImage.flush();
   pendingImage.close();
 
-  if (SPIFFS.exists(kBackupImagePath)) SPIFFS.remove(kBackupImagePath);
-  if (SPIFFS.exists(kSavedImagePath) &&
-      !SPIFFS.rename(kSavedImagePath, kBackupImagePath)) {
-    SPIFFS.remove(kPendingImagePath);
+  if (LittleFS.exists(kBackupImagePath)) LittleFS.remove(kBackupImagePath);
+  if (LittleFS.exists(kSavedImagePath) &&
+      !LittleFS.rename(kSavedImagePath, kBackupImagePath)) {
+    LittleFS.remove(kPendingImagePath);
     return false;
   }
-  if (!SPIFFS.rename(kPendingImagePath, kSavedImagePath)) {
-    if (SPIFFS.exists(kBackupImagePath))
-      SPIFFS.rename(kBackupImagePath, kSavedImagePath);
+  if (!LittleFS.rename(kPendingImagePath, kSavedImagePath)) {
+    if (LittleFS.exists(kBackupImagePath))
+      LittleFS.rename(kBackupImagePath, kSavedImagePath);
     return false;
   }
-  if (SPIFFS.exists(kBackupImagePath)) SPIFFS.remove(kBackupImagePath);
-  notePanelImage(false, "", 0);
+  if (LittleFS.exists(kBackupImagePath)) LittleFS.remove(kBackupImagePath);
+  notePanelImage(false, "", 0, kSavedImagePath);
   return true;
 }
 
 bool restoreSavedImage() {
   if (!imageStorageReady) return false;
-  const char *path = SPIFFS.exists(kSavedImagePath) ? kSavedImagePath
-                                                    : kBackupImagePath;
-  File saved = SPIFFS.open(path, FILE_READ);
-  if (!saved || saved.size() != g_geometry.imageBytes()) {
-    if (saved) saved.close();
-    return false;
-  }
-
-  Serial.println("Restoring saved image after unused upload session");
-  for (int16_t y = 0; y < g_geometry.height; ++y) {
-    if (saved.read(mainRow, g_geometry.rowBytes) != g_geometry.rowBytes) {
-      saved.close();
-      return false;
-    }
-    g_board->writeRow(mainRow, y);
-  }
-  saved.close();
+  const String path = activeImagePath();
+  Serial.print("Restoring saved image after unused upload session: ");
+  Serial.println(path);
+  if (!streamFileToBoard(path.c_str())) return false;
   g_board->refresh();
   g_board->hibernate();
+  g_panelHibernated = true;
   notePanelRestored();
   Serial.println("Saved image restored");
   return true;
-}
-
-// Samples VBAT while everything else is still quiet. Wi-Fi load sags the
-// battery enough to skew the reading, so run() calls this before any radio
-// starts. The first conversion after enabling the divider is discarded.
-int readBatteryMillivolts() {
-  pinMode(kBatteryEnablePin, OUTPUT);
-  digitalWrite(kBatteryEnablePin, HIGH);
-  delay(10);
-  analogSetPinAttenuation(kBatteryAdcPin, ADC_11db);
-  analogReadMilliVolts(kBatteryAdcPin);
-  uint32_t sum = 0;
-  for (int i = 0; i < 8; ++i) sum += analogReadMilliVolts(kBatteryAdcPin);
-  digitalWrite(kBatteryEnablePin, LOW);
-  return int(sum / 8) * 2;
 }
 
 // Single-cell LiPo open-circuit voltage mapped to charge, linear between
@@ -345,10 +419,13 @@ struct PanelState {
   bool badge = false;      // a badge is drawn over it
   String badgeText;
   int16_t badgeBox[4] = {0, 0, 0, 0};
+  String activePath = kSavedImagePath;
 };
 
 Schedule g_schedule;
 PanelState g_panel;
+uint32_t g_storedScheduleHash = 0;
+size_t g_storedScheduleLen = 0;
 
 // Latency marks live in RTC memory so wakes without a check-in (page flips,
 // menus) report at the next one. Names are copied: a pointer into flash
@@ -401,7 +478,12 @@ bool parseSchedule(const String &json, Schedule &out) {
 void loadPanelState() {
   Preferences preferences;
   if (!preferences.begin(kSchedPrefsNamespace, true)) return;
-  parseSchedule(preferences.getString("sched", ""), g_schedule);
+  const String storedSched = preferences.getString("sched", "");
+  if (storedSched.length()) {
+    parseSchedule(storedSched, g_schedule);
+    g_storedScheduleHash = fnv1a(storedSched);
+    g_storedScheduleLen = storedSched.length();
+  }
   g_panel.fromServer = preferences.getBool("server", false);
   g_panel.sha256 = preferences.getString("sha", "");
   g_panel.issued = preferences.getUInt("issued", 0);
@@ -409,6 +491,8 @@ void loadPanelState() {
   g_panel.badge = preferences.getBool("badge", false);
   g_panel.badgeText = preferences.getString("btext", "");
   preferences.getBytes("bbox", g_panel.badgeBox, sizeof(g_panel.badgeBox));
+  g_panel.activePath = preferences.getString("active_path", kSavedImagePath);
+  if (g_panel.activePath.isEmpty()) g_panel.activePath = kSavedImagePath;
   preferences.end();
   applyTimezone();
 }
@@ -423,10 +507,15 @@ void savePanelState() {
   preferences.putBool("badge", g_panel.badge);
   preferences.putString("btext", g_panel.badgeText);
   preferences.putBytes("bbox", g_panel.badgeBox, sizeof(g_panel.badgeBox));
+  preferences.putString("active_path", g_panel.activePath);
   preferences.end();
 }
 
 void storeSchedule(const String &json) {
+  const uint32_t hash = fnv1a(json);
+  if (hash == g_storedScheduleHash && json.length() == g_storedScheduleLen) {
+    return;  // identical to the persisted schedule; skip NVS write
+  }
   Schedule parsed;
   if (!parseSchedule(json, parsed)) {
     Serial.println("Ignoring malformed schedule");
@@ -434,9 +523,12 @@ void storeSchedule(const String &json) {
   }
   g_schedule = parsed;
   applyTimezone();
+  g_storedScheduleHash = hash;
+  g_storedScheduleLen = json.length();
   Preferences preferences;
   if (!preferences.begin(kSchedPrefsNamespace, false)) return;
-  preferences.putString("sched", json);
+  if (preferences.getString("sched", "") != json)
+    preferences.putString("sched", json);
   preferences.end();
   Serial.print("Schedule stored, wakes = ");
   Serial.println(unsigned(g_schedule.wakes.size()));
@@ -444,13 +536,15 @@ void storeSchedule(const String &json) {
 
 // Any image that reached the panel through the runtime: a server image
 // (fromServer, with its sha256 and content time) or a manual upload.
-void notePanelImage(bool fromServer, const String &sha256, uint32_t issued) {
+void notePanelImage(bool fromServer, const String &sha256, uint32_t issued,
+                    const String &activePath) {
   g_panel.fromServer = fromServer;
   g_panel.sha256 = sha256;
   g_panel.sha256.toLowerCase();
   g_panel.issued = issued ? issued : nowEpoch();
   g_panel.clean = true;
   g_panel.badge = false;
+  g_panel.activePath = activePath.length() ? activePath : String(kSavedImagePath);
   savePanelState();
 }
 
@@ -476,7 +570,7 @@ void syncClock() {
   udp.endPacket();
   const uint32_t sentAt = millis();
   g_clockSynced = false;
-  while (millis() - sentAt < 1000) {
+  while (millis() - sentAt < 250) {
     if (udp.parsePacket() >= 48 && udp.read(packet, sizeof(packet)) == 48) {
       const uint32_t seconds = uint32_t(packet[40]) << 24 |
                                uint32_t(packet[41]) << 16 |
@@ -594,6 +688,15 @@ bool updateBadge() {
   return false;
 }
 
+String currentPageName() {
+  if (rtcShownPage >= 0 && size_t(rtcShownPage) < g_pages.size())
+    return g_pages[rtcShownPage].name;
+  if (rtcShownPage >= 0 && size_t(rtcShownPage) == g_pages.size() &&
+      imageStorageReady && LittleFS.exists(kPhotoPath))
+    return "photo";
+  return "";
+}
+
 // The board supplies the static geometry object; reopen it and append the
 // per-boot fields so /api/status and MQTT report live device state.
 String dynamicStatusJson() {
@@ -631,7 +734,9 @@ String dynamicStatusJson() {
   json += panelStale() ? "true" : "false";
   json += ",\"badge\":";
   json += g_panel.badge ? "true" : "false";
-  json += "}";
+  json += ",\"page\":\"";
+  json += currentPageName();
+  json += "\"}";
   return json;
 }
 
@@ -807,6 +912,7 @@ void handleStatus() {
 }
 
 void forgetWifiCredentials() {
+  clearWifiCache();
   Preferences preferences;
   if (preferences.begin("wificaptive", false)) {
     preferences.clear();
@@ -1104,16 +1210,30 @@ void startUploadServer() {
   xTaskCreatePinnedToCore(serveHttp, "upload-http", 6144, nullptr, 1, nullptr, 1);
 }
 
-// Fast reconnect: the last association's channel and BSSID survive deep
-// sleep in RTC memory, so the next connection skips the scan. Lost on power
-// loss, and dropped after a failed fast attempt.
+// Fast reconnect: the last association's channel, BSSID, and DHCP lease
+// survive deep sleep in RTC memory, so the next connection skips both the scan
+// and the DHCP exchange. Lost on power loss, and dropped after a failed fast
+// attempt or failed MQTT connect.
 RTC_DATA_ATTR uint8_t rtcWifiBssid[6];
 RTC_DATA_ATTR int32_t rtcWifiChannel = 0;
 RTC_DATA_ATTR uint32_t rtcWifiSsidHash = 0;
+RTC_DATA_ATTR uint32_t rtcWifiIp = 0;
+RTC_DATA_ATTR uint32_t rtcWifiGw = 0;
+RTC_DATA_ATTR uint32_t rtcWifiSubnet = 0;
+RTC_DATA_ATTR uint32_t rtcWifiDns = 0;
 String g_wifiSsid;
 String g_wifiPassword;
 bool g_wifiFastAttempt = false;
+bool g_wifiUsedStaticIp = false;
 constexpr uint32_t kFastConnectMs = 4000;
+
+void clearWifiCache() {
+  rtcWifiChannel = 0;
+  rtcWifiIp = 0;
+  rtcWifiGw = 0;
+  rtcWifiSubnet = 0;
+  rtcWifiDns = 0;
+}
 
 uint32_t fnv1a(const String &text) {
   uint32_t hash = 2166136261u;
@@ -1142,6 +1262,14 @@ bool beginSavedWifi() {
   g_wifiSsid = ssid;
   g_wifiPassword = password;
   g_wifiFastAttempt = rtcWifiChannel > 0 && rtcWifiSsidHash == fnv1a(ssid);
+  g_wifiUsedStaticIp = false;
+  if (g_wifiFastAttempt && rtcWifiIp && rtcWifiGw && rtcWifiSubnet) {
+    WiFi.config(IPAddress(rtcWifiIp), IPAddress(rtcWifiGw),
+                IPAddress(rtcWifiSubnet), IPAddress(rtcWifiDns));
+    g_wifiUsedStaticIp = true;
+  } else {
+    WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+  }
   if (g_wifiFastAttempt)
     WiFi.begin(ssid.c_str(), password.c_str(), rtcWifiChannel, rtcWifiBssid);
   else
@@ -1154,12 +1282,14 @@ bool waitForWifi(uint32_t timeoutMs) {
   const uint32_t deadline = started + timeoutMs;
   while (WiFi.status() != WL_CONNECTED && int32_t(deadline - millis()) > 0) {
     if (g_wifiFastAttempt && millis() - started > kFastConnectMs) {
-      // The cached access point did not answer (moved channel, roamed, or
-      // gone): forget it and scan like a cold start.
-      Serial.println("Fast Wi-Fi reconnect failed; scanning");
+      // The cached access point or lease did not answer (moved channel,
+      // roamed, or gone): forget both and scan with DHCP like a cold start.
+      Serial.println("Fast Wi-Fi reconnect failed; scanning with DHCP");
       g_wifiFastAttempt = false;
-      rtcWifiChannel = 0;
+      g_wifiUsedStaticIp = false;
+      clearWifiCache();
       WiFi.disconnect();
+      WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
       WiFi.begin(g_wifiSsid.c_str(), g_wifiPassword.c_str());
     }
     delay(20);
@@ -1168,6 +1298,10 @@ bool waitForWifi(uint32_t timeoutMs) {
   rtcWifiChannel = WiFi.channel();
   memcpy(rtcWifiBssid, WiFi.BSSID(), sizeof(rtcWifiBssid));
   rtcWifiSsidHash = fnv1a(g_wifiSsid);
+  rtcWifiIp = uint32_t(WiFi.localIP());
+  rtcWifiGw = uint32_t(WiFi.gatewayIP());
+  rtcWifiSubnet = uint32_t(WiFi.subnetMask());
+  rtcWifiDns = uint32_t(WiFi.dnsIP());
   mark(g_wifiFastAttempt ? "wifi-fast" : "wifi-scan");
   return true;
 }
@@ -1349,6 +1483,7 @@ void runUploadSession() {
 // (or that a wait loop recorded on the way). The board's menu may chain
 // straight into another session — e.g. a "send a photo" entry — repeatedly.
 void runSessionAndMenu() {
+  setCpuFrequencyMhz(240);
   runUploadSession();
   while (g_menuInterrupt) {
     g_menuInterrupt = false;
@@ -1381,6 +1516,21 @@ String pendingSchedulePayload;
 bool pendingCmdSeen = false;
 bool pendingWakeSeen = false;
 bool pendingScheduleSeen = false;
+String g_pendingRefreshPath;
+bool g_lastCheckinRefreshed = false;
+
+RTC_DATA_ATTR bool rtcDiscoveryPublished = false;
+RTC_DATA_ATTR uint32_t rtcDiscoveryExpireAfter = 0;
+RTC_DATA_ATTR uint32_t rtcDiscoveryAt = 0;
+RTC_DATA_ATTR uint32_t rtcLastCheckin = 0;
+RTC_DATA_ATTR int32_t rtcLastRssi = 0;
+RTC_DATA_ATTR bool rtcHasCheckinStatus = false;
+
+uint32_t discoveryExpireAfter() {
+  return g_haConfig.wakeMinutes > 0
+             ? longestPlannedGapSeconds() + g_haConfig.wakeMinutes * 60 + 300
+             : 0;
+}
 
 void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
   String value;
@@ -1447,9 +1597,8 @@ String haDiscoveryPayload(const String &id) {
     // Retained state persists across HA restarts; expiry marks the device
     // unavailable when it misses the next check-in by a full interval, also
     // across the longest scheduled gap (quiet hours).
-    if (g_haConfig.wakeMinutes > 0)
-      component["expire_after"] =
-          longestPlannedGapSeconds() + g_haConfig.wakeMinutes * 60 + 300;
+    const uint32_t expireAfter = discoveryExpireAfter();
+    if (expireAfter > 0) component["expire_after"] = expireAfter;
   };
   sensor("battery", "Battery", "battery", "%",
          "{{ value_json.battery_pct }}", false);
@@ -1492,12 +1641,18 @@ String haDiscoveryPayload(const String &id) {
   return json;
 }
 
-// Downloads a full packed framebuffer (the device wire format, same bytes as
-// POST /api/image) and displays it, mirroring the HTTP upload path's SPIFFS
-// pending/commit sequence. The optional sha256 is verified before the panel
-// refreshes or the image is committed.
-bool fetchAndDisplayImage(const String &url, const String &sha256Hex,
-                          uint32_t issued) {
+// Downloads a full packed framebuffer (raw or r6pack) in 4 KB chunks into the
+// LittleFS pending/current/backup sequence and verifies the optional sha256.
+// Does NOT refresh the panel yet: queues `g_pendingRefreshPath` so MQTT can
+// ack and Wi-Fi can power off before the slow display refresh.
+bool fetchAndQueueImage(const String &url, const String &sha256Hex,
+                        const String &encoding, uint32_t issued) {
+  size_t expectedBytes = 0;
+  if (!expectedBytesForEncoding(encoding, expectedBytes)) {
+    Serial.print("Image command rejected: unsupported encoding ");
+    Serial.println(encoding);
+    return false;
+  }
   HTTPClient http;
   if (!url.startsWith("http://") || !http.begin(url)) {
     Serial.println("Image command rejected: only http:// URLs are supported");
@@ -1511,9 +1666,9 @@ bool fetchAndDisplayImage(const String &url, const String &sha256Hex,
     http.end();
     return false;
   }
-  if (http.getSize() != int(g_geometry.imageBytes())) {
+  if (http.getSize() != int(expectedBytes)) {
     Serial.print("Image fetch rejected: expected bytes = ");
-    Serial.println(g_geometry.imageBytes());
+    Serial.println(unsigned(expectedBytes));
     http.end();
     return false;
   }
@@ -1529,23 +1684,23 @@ bool fetchAndDisplayImage(const String &url, const String &sha256Hex,
 
   WiFiClient &stream = http.getStream();
   stream.setTimeout(15000);
+  size_t remaining = expectedBytes;
   bool ok = true;
-  for (int16_t y = 0; y < g_geometry.height && ok; ++y) {
-    if (stream.readBytes(mainRow, g_geometry.rowBytes) != g_geometry.rowBytes) {
-      Serial.print("Image fetch failed: short row ");
-      Serial.println(y);
+  uint32_t lastService = millis();
+  while (remaining && ok) {
+    const size_t want = min(remaining, sizeof(g_ioBuf));
+    const size_t got = stream.readBytes(g_ioBuf, want);
+    if (got != want || pendingImage.write(g_ioBuf, got) != got) {
+      Serial.println("Image fetch failed: short read or write error");
       ok = false;
       break;
     }
-    if (pendingImage.write(mainRow, g_geometry.rowBytes) !=
-        g_geometry.rowBytes) {
-      ok = false;
-      break;
+    if (wantHash) mbedtls_sha256_update_ret(&sha, g_ioBuf, got);
+    remaining -= got;
+    if (millis() - lastService > 1000) {
+      mqtt.loop();
+      lastService = millis();
     }
-    if (wantHash) mbedtls_sha256_update_ret(&sha, mainRow, g_geometry.rowBytes);
-    g_board->writeRow(mainRow, y);
-    // A large body outlasts the MQTT keepalive; service the connection.
-    if ((y % 100) == 99) mqtt.loop();
   }
   http.end();
 
@@ -1573,23 +1728,19 @@ bool fetchAndDisplayImage(const String &url, const String &sha256Hex,
     return false;
   }
   if (!commitPendingImage()) return false;
-  notePanelImage(true, wantHash ? sha256Hex : String(), issued);
+  notePanelImage(true, wantHash ? sha256Hex : String(), issued, kSavedImagePath);
   rtcShownPage = -1;  // a single image, outside any page set
-  Serial.println("MQTT image received; refreshing display");
-  g_board->refresh();
-  g_board->hibernate();
-  g_panelHibernated = true;
-  Serial.println("MQTT image displayed");
+  g_pendingRefreshPath = kSavedImagePath;
+  Serial.println("MQTT image committed; display refresh deferred until Wi-Fi off");
   return true;
 }
 
 // ---------------------------------------------------------------------------
 // Pages: named full-screen images from a `pages` command, stored as
-// /pg-<name>.bin with their sha256 in NVS. The first is the home view and
-// also becomes the saved image, so restore and staleness logic see it like
-// any server image. A manually uploaded photo is kept as /photo.bin and
-// offered as a last, local "Foto" page.
-
+// /pg-<name>.bin with their sha256 in NVS. The first is the home view; the
+// active image path in NVS points straight at the stored page file without
+// copying it into /current-image.bin. A manually uploaded photo is kept as
+// /photo.bin and offered as a last, local "Foto" page.
 
 String pagePath(const String &name) { return "/pg-" + name + ".bin"; }
 
@@ -1629,19 +1780,20 @@ bool validPageName(const String &name) {
   return true;
 }
 
-// Downloads one packed framebuffer into `path` (via a temp file), checking
-// the mandatory sha256; the panel is not touched.
-bool fetchToFile(const String &url, const String &sha256Hex, const String &path) {
+// Downloads one packed framebuffer (raw or r6pack) in 4 KB chunks into `path`
+// (via a temp file), checking the mandatory sha256; the panel is not touched.
+bool fetchToFile(const String &url, const String &sha256Hex, const String &path,
+                 size_t expectedBytes) {
   if (!imageStorageReady || sha256Hex.length() != 64) return false;
   HTTPClient http;
   if (!url.startsWith("http://") || !http.begin(url)) return false;
   http.setTimeout(15000);
-  if (http.GET() != HTTP_CODE_OK || http.getSize() != int(g_geometry.imageBytes())) {
+  if (http.GET() != HTTP_CODE_OK || http.getSize() != int(expectedBytes)) {
     http.end();
     return false;
   }
   const String temp = path + ".tmp";
-  File file = SPIFFS.open(temp, FILE_WRITE);
+  File file = LittleFS.open(temp, FILE_WRITE);
   if (!file) {
     http.end();
     return false;
@@ -1651,12 +1803,19 @@ bool fetchToFile(const String &url, const String &sha256Hex, const String &path)
   mbedtls_sha256_starts_ret(&sha, 0);
   WiFiClient &stream = http.getStream();
   stream.setTimeout(15000);
+  size_t remaining = expectedBytes;
   bool ok = true;
-  for (int16_t y = 0; y < g_geometry.height && ok; ++y) {
-    ok = stream.readBytes(mainRow, g_geometry.rowBytes) == g_geometry.rowBytes &&
-         file.write(mainRow, g_geometry.rowBytes) == g_geometry.rowBytes;
-    if (ok) mbedtls_sha256_update_ret(&sha, mainRow, g_geometry.rowBytes);
-    if ((y % 100) == 99) mqtt.loop();
+  uint32_t lastService = millis();
+  while (remaining && ok) {
+    const size_t want = min(remaining, sizeof(g_ioBuf));
+    const size_t got = stream.readBytes(g_ioBuf, want);
+    ok = (got == want) && (file.write(g_ioBuf, got) == got);
+    if (ok) mbedtls_sha256_update_ret(&sha, g_ioBuf, got);
+    remaining -= got;
+    if (millis() - lastService > 1000) {
+      mqtt.loop();
+      lastService = millis();
+    }
   }
   http.end();
   file.close();
@@ -1668,45 +1827,50 @@ bool fetchToFile(const String &url, const String &sha256Hex, const String &path)
   String expected = sha256Hex;
   expected.toLowerCase();
   if (!ok || expected != hex) {
-    SPIFFS.remove(temp);
+    LittleFS.remove(temp);
     return false;
   }
-  SPIFFS.remove(path);
-  return SPIFFS.rename(temp, path);
+  LittleFS.remove(path);
+  return LittleFS.rename(temp, path);
 }
 
-// Shows a stored image file and makes it the saved image (full refresh).
+// Streams a stored image file (raw or r6pack) straight to the panel without
+// duplicating it into /current-image.bin.
 bool displayFile(const char *path) {
-  File file = SPIFFS.open(path, FILE_READ);
-  if (!file || file.size() != g_geometry.imageBytes() || !beginPendingImage()) {
-    if (file) file.close();
-    return false;
-  }
-  bool ok = true;
-  for (int16_t y = 0; y < g_geometry.height && ok; ++y) {
-    ok = file.read(mainRow, g_geometry.rowBytes) == g_geometry.rowBytes &&
-         pendingImage.write(mainRow, g_geometry.rowBytes) == g_geometry.rowBytes;
-    if (ok) g_board->writeRow(mainRow, y);
-  }
-  file.close();
-  if (!ok || !commitPendingImage()) {
-    abortPendingImage();
-    return false;
-  }
+  if (!streamFileToBoard(path)) return false;
   g_board->refresh();
   g_board->hibernate();
   g_panelHibernated = true;
   return true;
 }
 
-bool copyFile(const char *from, const char *to) {
-  File in = SPIFFS.open(from, FILE_READ);
-  File out = SPIFFS.open(to, FILE_WRITE);
-  bool ok = in && out;
-  while (ok && in.available()) {
-    const size_t got = in.read(mainRow, g_geometry.rowBytes);
-    ok = out.write(mainRow, got) == got;
+bool executePendingRefresh() {
+  if (g_pendingRefreshPath.isEmpty()) return false;
+  const String path = g_pendingRefreshPath;
+  g_pendingRefreshPath = "";
+  Serial.print("Streaming committed image to display: ");
+  Serial.println(path);
+  if (!displayFile(path.c_str())) {
+    Serial.println("Deferred display refresh failed");
+    return false;
   }
+  mark("display");
+  Serial.println("Deferred image displayed");
+  return true;
+}
+
+bool copyFile(const char *from, const char *to) {
+  File in = LittleFS.open(from, FILE_READ);
+  File out = LittleFS.open(to, FILE_WRITE);
+  bool ok = in && out;
+  uint8_t *heapBuf = ok ? new (std::nothrow) uint8_t[4096] : nullptr;
+  uint8_t *buf = heapBuf ? heapBuf : mainRow;
+  const size_t bufSize = heapBuf ? 4096 : g_geometry.rowBytes;
+  while (ok && in.available()) {
+    const size_t got = in.read(buf, bufSize);
+    ok = out.write(buf, got) == got;
+  }
+  delete[] heapBuf;
   if (in) in.close();
   if (out) out.close();
   return ok;
@@ -1719,67 +1883,133 @@ bool returnHome(uint32_t minAgeSeconds) {
   const uint32_t now = nowEpoch();
   if (minAgeSeconds && now && rtcPageShownAt && now - rtcPageShownAt < minAgeSeconds)
     return false;
-  if (!displayFile(pagePath(g_pages[0].name).c_str())) return false;
-  notePanelImage(true, g_pages[0].sha256, g_panel.issued);
+  const String homePath = pagePath(g_pages[0].name);
+  if (!displayFile(homePath.c_str())) return false;
+  notePanelImage(true, g_pages[0].sha256, g_panel.issued, homePath);
   rtcShownPage = 0;
   Serial.println("Home view restored");
   return true;
 }
 
-// The `pages` command: fetch what changed, drop what is gone, show page 0
-// when it is new or another view is up.
+// The `pages` command: fetch what changed, drop what is gone, queue page 0
+// when it is new or another view timed out.
 bool applyPages(JsonArray list, uint32_t issued, String &detail) {
-  std::vector<Page> next;
-  std::vector<std::pair<String, String>> urls;
+  struct PageReq {
+    Page page;
+    String url;
+    size_t expectedBytes;
+  };
+  std::vector<PageReq> reqs;
   for (JsonObject entry : list) {
-    if (next.size() >= kMaxPages) break;
+    if (reqs.size() >= kMaxPages) break;
     Page page{entry["name"] | "", entry["title"] | "", entry["sha256"] | ""};
     page.sha256.toLowerCase();
-    if (!validPageName(page.name) || page.sha256.length() != 64) {
+    const String encoding = entry["encoding"] | "raw";
+    size_t expectedBytes = 0;
+    if (!validPageName(page.name) || page.sha256.length() != 64 ||
+        !expectedBytesForEncoding(encoding, expectedBytes)) {
       detail = "bad page entry";
       return false;
     }
-    next.push_back(page);
-    urls.push_back({page.name, entry["url"] | ""});
+    reqs.push_back({page, entry["url"] | "", expectedBytes});
   }
-  if (next.empty()) {
+  if (reqs.empty()) {
     detail = "no pages";
     return false;
   }
   int fetched = 0;
-  for (size_t i = 0; i < next.size(); ++i) {
-    const Page &page = next[i];
+  for (const PageReq &req : reqs) {
+    const Page &page = req.page;
+    const String path = pagePath(page.name);
     const auto known = std::find_if(g_pages.begin(), g_pages.end(),
                                     [&](const Page &p) { return p.name == page.name; });
+    bool haveValid = false;
     if (known != g_pages.end() && known->sha256 == page.sha256 &&
-        SPIFFS.exists(pagePath(page.name)))
-      continue;
-    if (!fetchToFile(urls[i].second, page.sha256, pagePath(page.name))) {
+        LittleFS.exists(path)) {
+      File existing = LittleFS.open(path, FILE_READ);
+      if (existing) {
+        haveValid = existing.size() == req.expectedBytes;
+        existing.close();
+      }
+    }
+    if (haveValid) continue;
+    if (!fetchToFile(req.url, page.sha256, path, req.expectedBytes)) {
       detail = "fetch failed: " + page.name;
       return false;
     }
     ++fetched;
   }
+
+  const String prevHomeSha = g_pages.empty() ? String() : g_pages[0].sha256;
+  const String prevShownName =
+      (rtcShownPage >= 0 && size_t(rtcShownPage) < g_pages.size())
+          ? g_pages[rtcShownPage].name
+          : String();
+  const bool wasOnPhoto =
+      rtcShownPage >= 0 && size_t(rtcShownPage) == g_pages.size();
+
+  std::vector<Page> next;
+  next.reserve(reqs.size());
+  for (const PageReq &req : reqs) next.push_back(req.page);
+
   for (const Page &old : g_pages) {
     if (std::none_of(next.begin(), next.end(),
                      [&](const Page &p) { return p.name == old.name; }))
-      SPIFFS.remove(pagePath(old.name));
+      LittleFS.remove(pagePath(old.name));
   }
   g_pages = next;
   savePages();
-  bool shown = false;
-  // Someone flipped to another view a moment ago: let them look; the home
-  // view returns on a later timer wake (returnHome).
-  const uint32_t now = nowEpoch();
-  const bool browsing = rtcShownPage > 0 && now && rtcPageShownAt &&
-                        now - rtcPageShownAt < kReturnHomeSeconds;
-  if (!browsing &&
-      (!g_panel.fromServer || g_panel.sha256 != g_pages[0].sha256 || rtcShownPage != 0)) {
-    shown = displayFile(pagePath(g_pages[0].name).c_str());
-    if (shown) {
-      notePanelImage(true, g_pages[0].sha256, issued);
-      rtcShownPage = 0;
+
+  // Keep rtcShownPage tracking the same named page if it shifted index.
+  bool shownRemoved = false;
+  if (prevShownName.length()) {
+    int found = -1;
+    for (size_t i = 0; i < g_pages.size(); ++i) {
+      if (g_pages[i].name == prevShownName) {
+        found = int(i);
+        break;
+      }
     }
+    if (found >= 0) rtcShownPage = int8_t(found);
+    else {
+      rtcShownPage = -1;
+      shownRemoved = true;
+    }
+  } else if (wasOnPhoto) {
+    rtcShownPage = int8_t(g_pages.size());
+  }
+
+  bool shown = false;
+  const uint32_t returnHomeSec = g_board->returnHomeSeconds();
+  const bool homeChanged = prevHomeSha != g_pages[0].sha256;
+  bool shouldShowHome = false;
+  if (returnHomeSec == 0) {
+    // Boards without automatic return-to-home (e.g. E1004) keep manually
+    // flipped pages up until a new home photo arrives (or the shown page was
+    // removed).
+    shouldShowHome =
+        homeChanged || shownRemoved ||
+        (rtcShownPage <= 0 &&
+         (!g_panel.fromServer || g_panel.sha256 != g_pages[0].sha256 ||
+          rtcShownPage != 0));
+  } else {
+    // Someone flipped to another view a moment ago: let them look; the home
+    // view returns on a later timer wake (returnHome).
+    const uint32_t now = nowEpoch();
+    const bool browsing = rtcShownPage > 0 && now && rtcPageShownAt &&
+                          now - rtcPageShownAt < returnHomeSec;
+    shouldShowHome =
+        !browsing &&
+        (!g_panel.fromServer || g_panel.sha256 != g_pages[0].sha256 ||
+         rtcShownPage != 0);
+  }
+  if (shouldShowHome) {
+    const String homePath = pagePath(g_pages[0].name);
+    notePanelImage(true, g_pages[0].sha256, issued, homePath);
+    rtcShownPage = 0;
+    rtcPageShownAt = nowEpoch();
+    g_pendingRefreshPath = homePath;
+    shown = true;
   }
   detail = "fetched " + String(fetched) + " of " + String(g_pages.size()) +
            (shown ? ", home shown" : "");
@@ -1787,13 +2017,21 @@ bool applyPages(JsonArray list, uint32_t issued, String &detail) {
 }
 
 // Status of the last successful check-in, for the board's status screen.
+// Keep volatile counters (`last`, `rssi`) in RTC RAM and only write `ssid`/`ip`
+// to NVS when they actually change.
 void persistCheckinStatus() {
+  rtcLastCheckin = nowEpoch();
+  rtcLastRssi = WiFi.RSSI();
+  rtcHasCheckinStatus = true;
+
+  const String ssid = WiFi.SSID();
+  const String ip = WiFi.localIP().toString();
   Preferences preferences;
   if (!preferences.begin(kStatusPrefsNamespace, false)) return;
-  preferences.putUInt("last", nowEpoch());
-  preferences.putInt("rssi", WiFi.RSSI());
-  preferences.putString("ssid", WiFi.SSID());
-  preferences.putString("ip", WiFi.localIP().toString());
+  if (preferences.getString("ssid", "") != ssid)
+    preferences.putString("ssid", ssid);
+  if (preferences.getString("ip", "") != ip)
+    preferences.putString("ip", ip);
   preferences.end();
 }
 
@@ -1973,8 +2211,10 @@ CommandOutcome processCommand(const String &payload, bool allowSession) {
   if (action == "image") {
     const String url = doc["url"] | "";
     const String sha = doc["sha256"] | "";
+    const String encoding = doc["encoding"] | "raw";
     const bool ok =
-        url.length() && fetchAndDisplayImage(url, sha, doc["issued"] | 0u);
+        url.length() &&
+        fetchAndQueueImage(url, sha, encoding, doc["issued"] | 0u);
     consumeCommand(commandId);
     publishEvent(String("{\"event\":\"image\",\"ok\":") +
                  (ok ? "true" : "false") + ",\"id\":\"" + commandId + "\"}");
@@ -1997,6 +2237,7 @@ CommandOutcome processCommand(const String &payload, bool allowSession) {
         preferences.putString("wifi_0_ssid", ssid);
         preferences.putString("wifi_0_pswd", password);
         preferences.end();
+        clearWifiCache();
       }
     }
     consumeCommand(commandId, true);  // never leave the password retained
@@ -2040,7 +2281,9 @@ CommandOutcome processCommand(const String &payload, bool allowSession) {
   }
 
   // Give the board a chance before rejecting: board-specific actions (e.g.
-  // the E1001 video player) live behind Board::handleCommand.
+  // the E1001 video player) live behind Board::handleCommand. Restore full CPU
+  // clock in case this was a timer wake running at 80 MHz.
+  setCpuFrequencyMhz(240);
   String detail;
   if (g_board->handleCommand(action, payload, detail,
                              [] { mqtt.loop(); })) {
@@ -2063,6 +2306,8 @@ CommandOutcome processCommand(const String &payload, bool allowSession) {
 // session; the caller runs it after the MQTT connection is torn down.
 bool runHaCheckin(bool allowSession) {
   g_checkinOk = false;
+  g_pendingRefreshPath = "";
+  g_lastCheckinRefreshed = false;
   if (!g_haConfig.enabled()) return false;
   if (WiFi.status() != WL_CONNECTED && !connectSavedWifi()) {
     Serial.println("Check-in skipped: Wi-Fi unavailable");
@@ -2089,11 +2334,27 @@ bool runHaCheckin(bool allowSession) {
   mqtt.setBufferSize(4096);
   mqtt.setKeepAlive(60);
   mqtt.setCallback(onMqttMessage);
-  const bool connected =
-      g_haConfig.user.length()
-          ? mqtt.connect(id.c_str(), g_haConfig.user.c_str(),
-                         g_haConfig.password.c_str())
-          : mqtt.connect(id.c_str());
+  auto tryMqttConnect = [&]() {
+    return g_haConfig.user.length()
+               ? mqtt.connect(id.c_str(), g_haConfig.user.c_str(),
+                              g_haConfig.password.c_str())
+               : mqtt.connect(id.c_str());
+  };
+  bool connected = tryMqttConnect();
+  if (!connected && (g_wifiFastAttempt || g_wifiUsedStaticIp)) {
+    // Cached AP or static DHCP lease may be stale: drop both and retry once
+    // with a full scan + DHCP before giving up.
+    Serial.println("MQTT connect failed on cached Wi-Fi/IP; retrying with full scan + DHCP");
+    clearWifiCache();
+    g_wifiFastAttempt = false;
+    g_wifiUsedStaticIp = false;
+    WiFi.disconnect(true, false);
+    delay(50);
+    if (connectSavedWifi()) {
+      if (!g_clockSynced) syncClock();
+      connected = tryMqttConnect();
+    }
+  }
   if (!connected) {
     Serial.print("Check-in skipped: MQTT connect failed, state = ");
     Serial.println(mqtt.state());
@@ -2140,9 +2401,20 @@ bool runHaCheckin(bool allowSession) {
     clearRetained(mqttSetWakeTopic);
   }
 
-  mqtt.publish(("homeassistant/device/" + id + "/config").c_str(),
-               haDiscoveryPayload(id).c_str(), true);
-  mqtt.publish(mqttStateTopic.c_str(), haStatePayload().c_str(), true);
+  // Publish discovery only on cold boot, when expire_after changes, or once
+  // every 24 h so routine check-ins skip ~2.5 KB of redundant metadata.
+  const uint32_t expireAfter = discoveryExpireAfter();
+  const uint32_t now = nowEpoch();
+  const bool discoveryDue =
+      !rtcDiscoveryPublished || expireAfter != rtcDiscoveryExpireAfter ||
+      (now && (!rtcDiscoveryAt || now - rtcDiscoveryAt >= 24 * 3600));
+  if (discoveryDue &&
+      mqtt.publish(("homeassistant/device/" + id + "/config").c_str(),
+                   haDiscoveryPayload(id).c_str(), true)) {
+    rtcDiscoveryPublished = true;
+    rtcDiscoveryExpireAfter = expireAfter;
+    if (now) rtcDiscoveryAt = now;
+  }
 
   if (g_markCount) {
     // [name, ms since that boot, boot number]; each boot starts with a mark
@@ -2166,22 +2438,44 @@ bool runHaCheckin(bool allowSession) {
   CommandOutcome outcome = CommandOutcome::None;
   if (pendingCmdSeen && pendingCmdPayload.length())
     outcome = processCommand(pendingCmdPayload, allowSession);
-  if (updateBadge()) g_panelHibernated = true;
+  if (g_pendingRefreshPath.isEmpty() && updateBadge()) g_panelHibernated = true;
   g_badgeChecked = true;
-  // Commands and the badge may have changed what the state reports; leave a
-  // fresh retained state behind.
+  // Publish retained state once at the end of the check-in (reflecting any
+  // command or badge change, or right before starting an upload session).
   mqtt.publish(mqttStateTopic.c_str(), haStatePayload().c_str(), true);
 
-  const uint32_t drainDeadline = millis() + 200;
+  const uint32_t drainDeadline = millis() + 50;
   while (int32_t(drainDeadline - millis()) > 0) {
     mqtt.loop();
-    delay(10);
+    delay(5);
   }
   mqtt.disconnect();
+
+  if (outcome != CommandOutcome::SessionRequested) {
+    // Power Wi-Fi down BEFORE streaming and refreshing the panel (saves 30-40 s
+    // of radio draw on E1004 and lets its DRF wait enter light sleep).
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    g_lastCheckinRefreshed = executePendingRefresh();
+  }
   return outcome == CommandOutcome::SessionRequested;
 }
 
 }  // namespace
+
+// Default battery sampler: VBAT through a 1:2 divider on GPIO1 gated by GPIO21.
+// Called before any radio powers up so Wi-Fi current sag does not skew it.
+int Board::readBatteryMillivolts() {
+  pinMode(kBatteryEnablePin, OUTPUT);
+  digitalWrite(kBatteryEnablePin, HIGH);
+  delay(10);
+  analogSetPinAttenuation(kBatteryAdcPin, ADC_11db);
+  analogReadMilliVolts(kBatteryAdcPin);
+  uint32_t sum = 0;
+  for (int i = 0; i < 8; ++i) sum += analogReadMilliVolts(kBatteryAdcPin);
+  digitalWrite(kBatteryEnablePin, LOW);
+  return int(sum / 8) * 2;
+}
 
 void mark(const char *name) {
   static bool started = false;  // the first mark of a boot opens it
@@ -2225,13 +2519,16 @@ bool g_begun = false;
 void begin(Board &board) {
   if (g_begun) return;
   g_begun = true;
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+    setCpuFrequencyMhz(80);
+  }
   mark(wakeReason());
   g_board = &board;
   g_geometry = board.geometry();
   httpRow = new uint8_t[g_geometry.rowBytes];
   mainRow = new uint8_t[g_geometry.rowBytes];
 
-  g_batteryMv = readBatteryMillivolts();
+  g_batteryMv = board.readBatteryMillivolts();
   Serial.print("Battery mV = ");
   Serial.println(g_batteryMv);
   loadHaConfig();
@@ -2239,19 +2536,41 @@ void begin(Board &board) {
   // Without a broker there is no check-in to prove a new firmware healthy.
   if (!g_haConfig.enabled()) confirmFirmware();
 
-  imageStorageReady = SPIFFS.begin(true);
+  imageStorageReady = LittleFS.begin(true, "/littlefs", 10, "spiffs");
   Serial.print("Image storage ready = ");
   Serial.println(imageStorageReady ? "yes" : "no");
   loadPages();
-  // RTC memory is lost on power-up; the panel shows page 0 when the saved
-  // server image is it.
-  if (rtcShownPage < 0 && !g_pages.empty() && g_panel.fromServer &&
-      g_panel.sha256 == g_pages[0].sha256)
-    rtcShownPage = 0;
+  // RTC memory is lost on power-up; recover the shown page from active_path
+  // (or page 0 when the saved server image matches it).
+  if (rtcShownPage < 0) {
+    for (size_t i = 0; i < g_pages.size(); ++i) {
+      if (g_panel.activePath == pagePath(g_pages[i].name)) {
+        rtcShownPage = int8_t(i);
+        break;
+      }
+    }
+    if (rtcShownPage < 0 && g_panel.activePath == kPhotoPath &&
+        imageStorageReady && LittleFS.exists(kPhotoPath)) {
+      rtcShownPage = int8_t(g_pages.size());
+    } else if (rtcShownPage < 0 && !g_pages.empty() && g_panel.fromServer &&
+               g_panel.sha256 == g_pages[0].sha256) {
+      rtcShownPage = 0;
+    }
+  }
+}
+
+String activeImagePath() {
+  if (imageStorageReady) {
+    if (g_panel.activePath.length() && LittleFS.exists(g_panel.activePath))
+      return g_panel.activePath;
+    if (LittleFS.exists(kSavedImagePath)) return String(kSavedImagePath);
+    if (LittleFS.exists(kBackupImagePath)) return String(kBackupImagePath);
+  }
+  return g_panel.activePath.length() ? g_panel.activePath : String(kSavedImagePath);
 }
 
 size_t pageCount() {
-  return g_pages.size() + (imageStorageReady && SPIFFS.exists(kPhotoPath) ? 1 : 0);
+  return g_pages.size() + (imageStorageReady && LittleFS.exists(kPhotoPath) ? 1 : 0);
 }
 
 String pageTitle(size_t index) {
@@ -2261,13 +2580,50 @@ String pageTitle(size_t index) {
 }
 
 bool readPage(size_t index, uint8_t *buffer) {
-  if (index >= pageCount()) return false;
+  if (!imageStorageReady || index >= pageCount()) return false;
   const String path = index < g_pages.size() ? pagePath(g_pages[index].name) : String(kPhotoPath);
-  File file = SPIFFS.open(path, FILE_READ);
-  const bool ok = file && file.size() == g_geometry.imageBytes() &&
-                  file.read(buffer, g_geometry.imageBytes()) == g_geometry.imageBytes();
-  if (file) file.close();
+  File file = LittleFS.open(path, FILE_READ);
+  if (!file) return false;
+  const StoredFormat fmt = detectStoredFormat(file.size());
+  if (fmt == StoredFormat::Invalid) {
+    file.close();
+    return false;
+  }
+  bool ok = true;
+  if (fmt == StoredFormat::Raw) {
+    ok = file.read(buffer, g_geometry.imageBytes()) == g_geometry.imageBytes();
+  } else {
+    const size_t srcRowBytes = g_geometry.r6packRowBytes();
+    const int16_t rowsPerChunk =
+        max<int16_t>(1, int16_t(sizeof(g_ioBuf) / srcRowBytes));
+    int16_t y = 0;
+    while (y < g_geometry.height && ok) {
+      const int16_t batch = min<int16_t>(rowsPerChunk, g_geometry.height - y);
+      const size_t want = size_t(batch) * srcRowBytes;
+      if (file.read(g_ioBuf, want) != want) {
+        ok = false;
+        break;
+      }
+      for (int16_t r = 0; r < batch; ++r) {
+        decodeR6Row(g_ioBuf + size_t(r) * srcRowBytes,
+                    buffer + size_t(y) * g_geometry.rowBytes,
+                    g_geometry.width);
+        ++y;
+      }
+    }
+  }
+  file.close();
   return ok;
+}
+
+bool showPage(size_t index) {
+  if (!imageStorageReady || index >= pageCount()) return false;
+  const String path =
+      index < g_pages.size() ? pagePath(g_pages[index].name) : String(kPhotoPath);
+  if (!displayFile(path.c_str())) return false;
+  notePageShown(index);
+  mark("flip");
+  return true;
 }
 
 int shownPage() { return rtcShownPage; }
@@ -2275,11 +2631,24 @@ int shownPage() { return rtcShownPage; }
 void notePageShown(size_t index) {
   rtcShownPage = int8_t(index);
   rtcPageShownAt = nowEpoch();
-  if (index == 0 && !g_pages.empty()) {
-    // Home is the saved image again (a manual upload may have replaced it),
-    // so restores and the staleness badge refer to it.
-    if (copyFile(pagePath(g_pages[0].name).c_str(), kSavedImagePath))
-      notePanelImage(true, g_pages[0].sha256, g_panel.issued);
+  if (index < g_pages.size()) {
+    const String path = pagePath(g_pages[index].name);
+    if (index == 0) {
+      // Home is the active server image again without copying it into
+      // /current-image.bin, so restores and the staleness badge refer to it.
+      notePanelImage(true, g_pages[0].sha256, g_panel.issued, path);
+    } else {
+      g_panel.activePath = path;
+      g_panel.clean = false;
+      g_panel.badge = false;
+      savePanelState();
+    }
+  } else if (index == g_pages.size() && imageStorageReady &&
+             LittleFS.exists(kPhotoPath)) {
+    g_panel.activePath = kPhotoPath;
+    g_panel.clean = false;
+    g_panel.badge = false;
+    savePanelState();
   } else {
     notePanelShowsSavedImage(false);
   }
@@ -2291,11 +2660,16 @@ Status status() {
   out.batteryPct = batteryPercent(g_batteryMv);
   Preferences preferences;
   if (preferences.begin(kStatusPrefsNamespace, true)) {
-    out.lastCheckin = preferences.getUInt("last", 0);
-    out.rssi = preferences.getInt("rssi", 0);
+    out.lastCheckin = rtcHasCheckinStatus ? rtcLastCheckin
+                                          : preferences.getUInt("last", 0);
+    out.rssi = rtcHasCheckinStatus ? int(rtcLastRssi)
+                                   : preferences.getInt("rssi", 0);
     out.ssid = preferences.getString("ssid", "");
     out.ip = preferences.getString("ip", "");
     preferences.end();
+  } else if (rtcHasCheckinStatus) {
+    out.lastCheckin = rtcLastCheckin;
+    out.rssi = int(rtcLastRssi);
   }
   plannedSleepSeconds(&out.nextWake);
   out.issued = g_panel.issued;
@@ -2312,7 +2686,8 @@ bool checkInNow(bool &changed) {
   const String before = g_panel.sha256;
   const int shownBefore = rtcShownPage;
   runHaCheckin(false);
-  changed = g_panel.sha256 != before || rtcShownPage != shownBefore;
+  changed = g_lastCheckinRefreshed || g_panel.sha256 != before ||
+            rtcShownPage != shownBefore;
   return g_checkinOk;
 }
 
@@ -2326,14 +2701,16 @@ void run(Board &board) {
     Serial.println("Timer wake: Home Assistant check-in");
     const bool session = runHaCheckin(true);
     // Another view has been up for a while: back to the home page.
-    if (returnHome(kReturnHomeSeconds)) g_badgeChecked = false;
+    const uint32_t returnHomeSec = board.returnHomeSeconds();
+    if (!session && returnHomeSec > 0 && returnHome(returnHomeSec))
+      g_badgeChecked = false;
     // Also when the check-in failed: a stale image is exactly that case.
     if (!g_badgeChecked && updateBadge()) g_panelHibernated = true;
     if (session) {
       runSessionAndMenu();
     } else if (!g_panelHibernated) {
-      // setup() reset the panel controller; park it again like the
-      // no-command path so it does not draw standby current through sleep.
+      // Park the panel controller if it was initialized so it does not draw
+      // standby current through sleep.
       board.hibernate();
     }
     goToSleep();

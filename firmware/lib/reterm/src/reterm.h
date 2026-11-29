@@ -26,6 +26,8 @@ struct Geometry {
   int16_t height;
   size_t rowBytes;  // packed native bytes per row (4bpp: width/2, 1bpp: width/8)
   size_t imageBytes() const { return rowBytes * size_t(height); }
+  size_t r6packRowBytes() const { return size_t(width) / 3; }
+  size_t r6packBytes() const { return r6packRowBytes() * size_t(height); }
 };
 
 // What the board's menu wants after it closes.
@@ -81,6 +83,19 @@ class Board {
     return false;
   }
 
+  // True when this board accepts the 3-pixels-per-byte `r6pack` wire/storage
+  // encoding (6-color 4bpp panels whose width is divisible by 6).
+  virtual bool supportsR6Pack() const { return false; }
+
+  // How long a manually selected non-home view stays up before a timer wake
+  // returns to page 0. Zero disables automatic return-to-home so manually
+  // browsed pages stay up until a new home image arrives.
+  virtual uint32_t returnHomeSeconds() const { return 15 * 60; }
+
+  // Samples battery voltage in millivolts before any radio powers up. Default
+  // reads the 1:2 VBAT divider on GPIO1 gated by GPIO21.
+  virtual int readBatteryMillivolts();
+
   // True when this boot was caused by the board's wake control.
   virtual bool wokeByButton() const = 0;
   // Called once right after a button wake. Return true when the user keeps
@@ -108,13 +123,21 @@ void run(Board &board);
 // between them without any network.
 size_t pageCount();
 String pageTitle(size_t index);
-// Reads page `index` (geometry().imageBytes() bytes) into `buffer`.
+// Reads page `index` (geometry().imageBytes() bytes, decoded if stored as
+// r6pack) into `buffer`.
 bool readPage(size_t index, uint8_t *buffer);
+// Streams page `index` directly from LittleFS to the panel (decoding r6pack
+// row-by-row without an extra framebuffer), refreshes, hibernates, and marks
+// it shown.
+bool showPage(size_t index);
 // The page the panel shows, or -1 when it shows something else (a manual
 // upload outside the page set, a QR screen, a game).
 int shownPage();
 // Boards call this after they put page `index` on the panel.
 void notePageShown(size_t index);
+// LittleFS path of the active saved image (e.g. a page file or
+// /current-image.bin).
+String activeImagePath();
 
 // --- Status and actions ----------------------------------------------------
 struct Status {

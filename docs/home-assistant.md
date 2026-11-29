@@ -36,10 +36,12 @@ the integration. Settings live in the `reterm-ha` NVS namespace, next to the
 
 - `goToSleep()` arms `esp_sleep_enable_timer_wakeup` alongside the button
   wake whenever a broker and a non-zero interval are configured.
-- On a timer wake the device reads the battery (before Wi-Fi, divider gated
-  by GPIO21, ADC on GPIO1 ×2), connects, publishes discovery + retained
-  state, processes retained commands, and sleeps. The panel is untouched
-  unless a command replaced the image.
+- On a timer wake the device drops the CPU to 80 MHz, reads the battery
+  (before Wi-Fi, divider gated by GPIO21, ADC on GPIO1 ×2), connects,
+  processes retained commands, publishes retained state once, powers Wi-Fi
+  off, and only then refreshes the panel if an image or page changed (the
+  E1004 keeps its display unpowered on idle wakes and enters light sleep
+  during the 30–40 s panel refresh).
 - After every button/UART upload session the device also publishes a state
   update (Wi-Fi is already up, so this is nearly free). Session commands are
   refused there: one session per wake.
@@ -52,9 +54,16 @@ the integration. Settings live in the `reterm-ha` NVS namespace, next to the
   checks in right away instead of waiting a full interval.
 - Wakes from deep sleep skip the three-second UART command window; only a
   power-on or reset keeps it for the workbench tools.
-- Wi-Fi reconnects skip the scan: the last association's channel and BSSID
-  survive deep sleep in RTC memory. If that access point does not answer
-  within 4 s the device forgets it and scans as after a power-on.
+- Wi-Fi reconnects skip both the scan and DHCP: the last association's
+  channel, BSSID, and IPv4 lease survive deep sleep in RTC memory. If the AP
+  does not answer within 4 s, or MQTT connect fails on the cached lease, the
+  device clears the cache and falls back to a full scan + DHCP.
+- Images and pages are persisted on **LittleFS** (mounted on the existing
+  `spiffs` partition label); the active image path (`active_path` in NVS)
+  points directly at the displayed page file without copying it into
+  `/current-image.bin`, while manual uploads and single `image` commands keep
+  the atomic `/pending-image.bin` → `/current-image.bin` → `/previous-image.bin`
+  sequence.
 - Latency marks (milliseconds since boot) are kept in RTC memory across
   wakes without a check-in (view flips, menus) and published at the next
   check-in as `{"event":"timing","marks":[["button",0,12],["flip",412,12],…]}`
@@ -63,10 +72,30 @@ the integration. Settings live in the `reterm-ha` NVS namespace, next to the
 - Check-ins no longer wait a fixed three seconds for retained messages: the
   device publishes to its own `reterm/<id>/sync` after subscribing and
   continues once that message arrives behind the retained ones.
-- Every check-in syncs the clock over SNTP from the DHCP gateway (3 s at
-  most). The RTC keeps the time across deep sleep, so a missed sync only adds
-  drift (the internal RC oscillator can drift a few percent, i.e. minutes
-  over a long night).
+- Every check-in syncs the clock over SNTP from the DHCP gateway (250 ms
+  timeout). The RTC keeps the time across deep sleep, so a missed sync only
+  adds drift (the internal RC oscillator can drift a few percent, i.e.
+  minutes over a long night).
+
+## E1004 touchbar controls
+
+The E1004's IQS323 3-pad capacitive touchbar wakes the frame over EXT0:
+
+- **Left pad (`CH0`)**: when more than one page is stored, flips to the
+  previous page offline (no Wi-Fi) and sleeps.
+- **Right pad (`CH2`)**: when more than one page is stored, flips to the
+  next page offline (no Wi-Fi) and sleeps.
+- **Middle pad (`CH1`)** (or any pad when fewer than two pages exist):
+  - **Short tap (`< 1.2 s`)** when a broker is configured: runs an immediate
+    MQTT check-in to pull any queued image/pages, then sleeps.
+  - **Hold (`1.2–5 s`)** (or tap when no broker is configured): starts the
+    QR Wi-Fi upload session.
+  - **Long hold (`>= 5 s`)**: forgets saved Wi-Fi credentials and opens the
+    provisioning portal.
+
+Manually browsed pages on the E1004 stay up across timer wakes (`returnHomeSeconds() == 0`)
+until a new home page arrives in a `pages` command. The E1001 keeps the
+15-minute return-to-home timeout.
 
 ## Wake schedule and out-of-date badge
 
@@ -98,9 +127,11 @@ reads it on every check-in, persists it, and never clears it:
 - `tz`: POSIX TZ string for badge times (default Europe/Berlin).
 
 The state topic adds `next_wake` (epoch), `next_wake_iso`, `clock`, `stale`,
-and `badge`; discovery adds a "Next wake" timestamp sensor and an "Image
-out of date" problem binary sensor, and stretches `expire_after` over the
-longest planned gap so quiet hours do not mark the device unavailable.
+`badge`, and `page` (current page name, `"photo"`, or `""`); E1004 also
+reports `"encodings":["raw","r6pack"]`. Discovery adds a "Next wake"
+timestamp sensor and an "Image out of date" problem binary sensor, and
+stretches `expire_after` over the longest planned gap so quiet hours do not
+mark the device unavailable.
 
 ## MQTT surface
 
@@ -120,8 +151,9 @@ The provisioning AP and MQTT use the same persisted device ID.
 | `reterm/<id>/event` | device → HA | no | acks: `{"event":"image","ok":…,"id":…}`, `{"event":"session","url":…}`, errors |
 
 Sensors carry `expire_after` (longest planned gap + interval + 5 min) so the device shows
-unavailable after two missed check-ins. Discovery is republished on every
-check-in, so a wiped broker heals itself.
+unavailable after two missed check-ins. Discovery is published on cold boot,
+whenever `expire_after` changes, or once every 24 h, so routine check-ins
+stay lean while a wiped broker still heals itself.
 
 ## Commands
 
@@ -133,10 +165,16 @@ an id are cleared, and so is the `wifi` command, so its password does not
 stay on the broker. `tools/ha-publish-image.py` appends a
 timestamp so identical images can be re-sent deliberately.
 
-- `{"action":"image","id":"…","url":"http://…","sha256":"…"}` — the device
-  GETs the URL (exact packed wire format, same bytes as `POST /api/image`),
-  streams it to the panel and the SPIFFS pending/current/backup sequence, and
-  refreshes only after the optional sha256 verifies. Only `http://` URLs.
+- `{"action":"image","id":"…","url":"http://…","sha256":"…","encoding":"raw|r6pack"}` —
+  the device GETs the URL in 4 KB chunks into the LittleFS
+  pending/current/backup sequence, verifies the optional sha256 over the wire
+  bytes, acks over MQTT, turns Wi-Fi off, and then refreshes the panel.
+  `encoding` defaults to `"raw"` (exact packed wire format, same bytes as
+  `POST /api/image`). On E1004 (`"encodings":["raw","r6pack"]`), `"r6pack"`
+  packs 3 horizontal 6-color pixels (`0..5`) per byte as
+  `p0 * 36 + p1 * 6 + p2` (640,000 bytes for 1200×1600, 400 bytes/row;
+  stored as-is in LittleFS and decoded row-by-row when refreshing). Only
+  `http://` URLs.
 - `{"action":"session","id":"…"}` — the device starts a normal QR upload
   session and first publishes the tokenized URL to `reterm/<id>/event`; an HA
   automation can forward it as a phone notification, replacing a walk to the
@@ -170,16 +208,19 @@ timestamp so identical images can be re-sent deliberately.
   Clear the retained message once the new version is confirmed.
 - `image` commands may carry `"issued": <epoch>`, the content time the
   out-of-date badge shows.
-- `{"action":"pages","id":"…","issued":…,"pages":[{"name":"woche","title":"Diese Woche","url":"http://…","sha256":"…"},…]}`
+- `{"action":"pages","id":"…","issued":…,"pages":[{"name":"woche","title":"Diese Woche","url":"http://…","sha256":"…","encoding":"raw|r6pack"},…]}`
   — up to eight named views (names `a-z0-9-`, at most 12 characters, sha256
-  mandatory). The device fetches only pages whose sha256 changed, deletes
-  pages no longer listed, and shows the first (the home view) when it is new
-  — unless someone flipped to another view in the last 15 minutes. The home
-  view also becomes the saved image, so the schedule's `sha256` and the
-  badge refer to it. Ack: `{"event":"pages","ok":…,"detail":"fetched 1 of 3, home shown"}`.
-  The last manually uploaded photo is kept as a local "Foto" page. A timer
+  mandatory over the fetched wire bytes, optional `encoding` per entry). The
+  device fetches only pages whose sha256 changed, deletes pages no longer
+  listed, and shows the first (the home view) when it is new — on E1001
+  unless someone flipped to another view in the last 15 minutes, and on E1004
+  whenever the home page changed. The active page path is stored in NVS
+  (`active_path`) without duplicating the file into `/current-image.bin`, so
+  restore and badge logic read it directly. Ack:
+  `{"event":"pages","ok":…,"detail":"fetched 1 of 3, home shown"}`. The last
+  manually uploaded photo is kept as a local "Foto" page. On E1001, a timer
   wake brings the home view back once another view has been up for 15
-  minutes.
+  minutes; E1004 keeps manually flipped pages until a new home photo arrives.
 
 ## Sending an image from the HA side
 
