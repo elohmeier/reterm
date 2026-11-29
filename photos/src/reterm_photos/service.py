@@ -28,6 +28,7 @@ from .imaging import (
     render_preview,
 )
 from .imaging.framing import open_photo
+from .imaging.saliency import estimate_smart_crop_center
 from .publisher import MqttPublisher, build_pages_command, resolve_encoding
 from .scheduler import (
     DeckSlot,
@@ -325,6 +326,42 @@ class PhotoFrameService:
                 parts.append(date_src)
         return "   |   ".join(parts)
 
+    def _resolve_focal_point(
+        self,
+        rec: PhotoRecord,
+        img: Image.Image,
+        target_size: tuple[int, int],
+        override: tuple[float, float] | None = None,
+    ) -> tuple[float, float]:
+        if override is not None:
+            return override
+        if rec.focal_x is not None and rec.focal_y is not None:
+            return (rec.focal_x, rec.focal_y)
+
+        # Cache neural attention focal point per photo + aspect ratio so U2-Net/YuNet
+        # runs once per photo instead of on every render/preview tweak.
+        aspect_key = f"{target_size[0]}x{target_size[1]}"
+        cache_key = f"{rec.guid}:{rec.checksum}:{aspect_key}"
+        cache = self.db.get_kv("auto_focal_cache")
+        if isinstance(cache, dict) and isinstance(cache.get(cache_key), list):
+            entry = cache[cache_key]
+            if len(entry) == 2:
+                return (float(entry[0]), float(entry[1]))
+
+        fx, fy, backend = estimate_smart_crop_center(img, target_size)
+        log.debug(
+            "Auto focal point for %s (%s) via %s: (%.3f, %.3f)",
+            rec.guid,
+            aspect_key,
+            backend,
+            fx,
+            fy,
+        )
+        next_cache = dict(cache) if isinstance(cache, dict) else {}
+        next_cache[cache_key] = [round(fx, 4), round(fy, 4)]
+        self.db.set_kv("auto_focal_cache", next_cache)
+        return (fx, fy)
+
     def render_slot(
         self,
         slot: DeckSlot,
@@ -349,17 +386,15 @@ class PhotoFrameService:
             raise FileNotFoundError(f"No photos found for slot {slot.slot_id}")
 
         pil_images = [open_photo(Path(r.local_path)) for r in records]
-        focal_points = [
-            (r.focal_x, r.focal_y)
-            if (r.focal_x is not None and r.focal_y is not None)
-            else None
-            for r in records
-        ]
         mode = (
             records[0].framing_override or cfg["framing_mode"]
             if len(records) == 1
             else "auto_diptych"
         )
+        focal_points = [
+            self._resolve_focal_point(r, img, geom.canvas_size)
+            for r, img in zip(records, pil_images, strict=True)
+        ]
         preset = records[0].preset_override or cfg["dither_preset"]
         caption = self._slot_caption(records)
 
@@ -418,15 +453,12 @@ class PhotoFrameService:
             max(60, int(round(cw * scale)) // 2 * 2),
             max(60, int(round(ch * scale)) // 2 * 2),
         )
-        fp = (
+        override_fp = (
             (focal_x, focal_y)
             if (focal_x is not None and focal_y is not None)
-            else (
-                (rec.focal_x, rec.focal_y)
-                if (rec.focal_x is not None and rec.focal_y is not None)
-                else None
-            )
+            else None
         )
+        fp = self._resolve_focal_point(rec, img, geom.canvas_size, override=override_fp)
         mode = framing_mode or rec.framing_override or cfg["framing_mode"]
         preset = dither_preset or rec.preset_override or cfg["dither_preset"]
 
@@ -469,6 +501,7 @@ class PhotoFrameService:
 
     def _slot_signature(self, slot: DeckSlot, cfg: dict[str, Any], encoding: str) -> str:
         parts = [
+            "v2-smartcrop",
             slot.slot_id,
             cfg["device_model"],
             cfg["orientation"],
@@ -581,6 +614,15 @@ class PhotoFrameService:
                 cfg, photos, home_caption or window[0][2].title
             )
             self.publisher.publish_companion_state(state_payload)
+            if mqtt_jpeg is None:
+                cached_preview = self.config.rendered_dir / "today-working.jpg"
+                if cached_preview.is_file():
+                    with Image.open(cached_preview) as prev_img:
+                        copy = prev_img.convert("RGB")
+                        copy.thumbnail((600, 800), Image.Resampling.LANCZOS)
+                        buf = io.BytesIO()
+                        copy.save(buf, format="JPEG", quality=82)
+                        mqtt_jpeg = buf.getvalue()
             if mqtt_jpeg is not None:
                 self.publisher.publish_preview_jpeg(mqtt_jpeg)
 

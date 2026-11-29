@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .saliency import compute_attention_map, estimate_smart_crop_center
+
 try:
     from pillow_heif import register_heif_opener
 
@@ -74,105 +76,79 @@ def photo_matches_frame(
     return (ph >= pw) == (ch >= cw)
 
 
-def estimate_focal_point(image: Image.Image) -> tuple[float, float]:
-    """Fast deterministic saliency focal-point estimator in pure NumPy/Pillow.
+def estimate_focal_point(
+    image: Image.Image,
+    target_size: tuple[int, int] | None = None,
+    *,
+    models_dir: Path | None = None,
+) -> tuple[float, float]:
+    """Estimate the optimal normalized ``(fx, fy)`` attention focal point.
 
-    Combines Sobel edge energy, local color variance, and a warm skin-tone prior
-    biased gently toward upper-center thirds (where faces usually live).
-    Returns normalized (cx, cy) in [0.1, 0.9].
+    Uses U2-Net-P saliency + YuNet face boost (when ONNX models are available)
+    and an exact sliding-window crop optimizer when ``target_size`` is given.
     """
-    small = image.convert("RGB")
-    small.thumbnail((160, 160), Image.Resampling.BILINEAR)
-    arr = np.asarray(small, dtype=np.float32)
-    h, w, _ = arr.shape
-    if h < 4 or w < 4:
-        return (0.5, 0.45)
+    if target_size is not None:
+        fx, fy, _ = estimate_smart_crop_center(image, target_size, models_dir=models_dir)
+        return (fx, fy)
 
-    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
-    luma = 0.299 * r + 0.587 * g + 0.114 * b
-
-    # 1. Sobel gradient magnitude (edge energy).
-    gx = (
-        -luma[:-2, :-2]
-        + luma[:-2, 2:]
-        - 2.0 * luma[1:-1, :-2]
-        + 2.0 * luma[1:-1, 2:]
-        - luma[2:, :-2]
-        + luma[2:, 2:]
-    )
-    gy = (
-        -luma[:-2, :-2]
-        - 2.0 * luma[:-2, 1:-1]
-        - luma[:-2, 2:]
-        + luma[2:, :-2]
-        + 2.0 * luma[2:, 1:-1]
-        + luma[2:, 2:]
-    )
-    edges = np.hypot(gx, gy)
-    edges = edges / (float(edges.max()) + 1e-5)
-
-    # 2. Local contrast / entropy proxy (3x3 luminance deviation).
-    mean3 = (
-        luma[:-2, :-2]
-        + luma[:-2, 1:-1]
-        + luma[:-2, 2:]
-        + luma[1:-1, :-2]
-        + luma[1:-1, 1:-1]
-        + luma[1:-1, 2:]
-        + luma[2:, :-2]
-        + luma[2:, 1:-1]
-        + luma[2:, 2:]
-    ) / 9.0
-    local_var = np.abs(luma[1:-1, 1:-1] - mean3)
-    local_var = local_var / (float(local_var.max()) + 1e-5)
-
-    # 3. Skin-tone warmth cluster in YCbCr (fast face/subject heuristic).
-    cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
-    cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
-    skin = (
-        (luma > 45.0)
-        & (luma < 235.0)
-        & (cb >= 77.0)
-        & (cb <= 127.0)
-        & (cr >= 133.0)
-        & (cr <= 173.0)
-    )[1:-1, 1:-1].astype(np.float32)
-
-    # 4. Gentle center/upper-third prior so flat scenes default smoothly.
-    yy, xx = np.mgrid[0 : h - 2, 0 : w - 2].astype(np.float32)
-    nx = (xx + 1.0) / float(w)
-    ny = (yy + 1.0) / float(h)
-    prior = np.exp(-(((nx - 0.5) ** 2) / 0.18 + ((ny - 0.44) ** 2) / 0.18))
-
-    saliency = (0.45 * edges + 0.30 * local_var + 0.65 * skin) * (0.4 + 0.6 * prior)
-    # Emphasize peaks rather than flat background noise.
-    saliency = np.maximum(saliency - float(np.percentile(saliency, 55)), 0.0) ** 1.5
-    total = float(saliency.sum())
+    attention, _ = compute_attention_map(image, models_dir=models_dir)
+    h, w = attention.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx + 0.5) / float(w)
+    ny = (yy + 0.5) / float(h)
+    total = float(attention.sum())
     if total <= 1e-6:
         return (0.5, 0.45)
-
-    cx = float((saliency * nx).sum() / total)
-    cy = float((saliency * ny).sum() / total)
-    return (max(0.1, min(0.9, cx)), max(0.1, min(0.9, cy)))
+    cx = float((attention * nx).sum() / total)
+    cy = float((attention * ny).sum() / total)
+    return (max(0.05, min(0.95, cx)), max(0.05, min(0.95, cy)))
 
 
 def smart_crop_image(
     image: Image.Image,
     target_size: tuple[int, int],
     focal_point: tuple[float, float] | None = None,
+    *,
+    models_dir: Path | None = None,
 ) -> Image.Image:
-    """Full-bleed cover crop centered around focal_point (or estimated saliency)."""
+    """Full-bleed cover crop centered directly on ``focal_point`` (or neural attention).
+
+    Places the exact target-aspect crop box centered at ``(fx * w, fy * h)``,
+    clamped to image bounds, so clicking a subject or using the sliding-window
+    optimizer centers that exact point in the frame.
+    """
     tw, th = target_size
     rgb = image.convert("RGB")
-    cx, cy = focal_point if focal_point is not None else estimate_focal_point(rgb)
-    cx = max(0.0, min(1.0, cx))
-    cy = max(0.0, min(1.0, cy))
-    return ImageOps.fit(
-        rgb,
-        (tw, th),
-        method=Image.Resampling.LANCZOS,
-        centering=(cx, cy),
+    src_w, src_h = rgb.size
+    if src_w <= 0 or src_h <= 0 or tw <= 0 or th <= 0:
+        return ImageOps.fit(rgb, (max(1, tw), max(1, th)), method=Image.Resampling.LANCZOS)
+
+    fx, fy = (
+        focal_point
+        if focal_point is not None
+        else estimate_focal_point(rgb, target_size=(tw, th), models_dir=models_dir)
     )
+    fx = max(0.0, min(1.0, fx))
+    fy = max(0.0, min(1.0, fy))
+
+    src_aspect = src_w / src_h
+    tgt_aspect = tw / th
+    if src_aspect > tgt_aspect:
+        crop_h = src_h
+        crop_w = max(1, min(src_w, int(round(src_h * tgt_aspect))))
+    else:
+        crop_w = src_w
+        crop_h = max(1, min(src_h, int(round(src_w / tgt_aspect))))
+
+    left = int(round(fx * src_w - crop_w / 2.0))
+    top = int(round(fy * src_h - crop_h / 2.0))
+    left = max(0, min(src_w - crop_w, left))
+    top = max(0, min(src_h - crop_h, top))
+
+    cropped = rgb.crop((left, top, left + crop_w, top + crop_h))
+    if cropped.size != (tw, th):
+        cropped = cropped.resize((tw, th), Image.Resampling.LANCZOS)
+    return cropped
 
 
 def _load_caption_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -317,7 +293,7 @@ def compose_diptych(
 def frame_photos(
     images: Sequence[Image.Image],
     *,
-    mode: str = "auto_diptych",
+    mode: str = "smart_crop",
     canvas_size: tuple[int, int] = (1200, 1600),
     focal_points: Sequence[tuple[float, float] | None] | None = None,
     caption: str = "",

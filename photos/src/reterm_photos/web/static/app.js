@@ -198,7 +198,7 @@
     const cfg = state.settings;
     $("setAlbum").value = cfg.icloud_album || "";
     $("setOrientation").value = cfg.orientation || "portrait";
-    $("setFraming").value = cfg.framing_mode || "auto_diptych";
+    $("setFraming").value = cfg.framing_mode || "smart_crop";
     $("setPreset").value = cfg.dither_preset || "natural";
     $("setTimes").value = (cfg.schedule_times || ["06:30"]).join(", ");
     $("setTimezone").value = cfg.timezone || "Europe/Berlin";

@@ -181,7 +181,7 @@ def build_ha_discovery_messages(
         (
             "framing_mode",
             "Framing mode",
-            ["auto_diptych", "mat", "smart_crop"],
+            ["smart_crop", "mat", "auto_diptych"],
             "mdi:crop",
         ),
         (

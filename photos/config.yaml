@@ -31,7 +31,7 @@ options:
   orientation: portrait
   icloud_album: ""
   local_dir: ""
-  framing_mode: auto_diptych
+  framing_mode: smart_crop
   dither_preset: natural
   show_captions: true
   timezone: Europe/Berlin
@@ -51,7 +51,7 @@ schema:
   orientation: list(portrait|landscape)
   icloud_album: str?
   local_dir: str?
-  framing_mode: list(auto_diptych|mat|smart_crop)
+  framing_mode: list(smart_crop|mat|auto_diptych)
   dither_preset: list(natural|vivid|atkinson)
   show_captions: bool
   timezone: str

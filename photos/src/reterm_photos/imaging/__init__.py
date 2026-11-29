@@ -20,6 +20,11 @@ from .pack import (
     unpack_raw_4bpp,
 )
 from .palette import Palette, load_palette, srgb_to_oklab
+from .saliency import (
+    compute_attention_map,
+    estimate_smart_crop_center,
+    find_optimal_crop_center,
+)
 
 __all__ = [
     "DITHER_PRESETS",
@@ -28,8 +33,11 @@ __all__ = [
     "Palette",
     "compose_diptych",
     "compose_mat",
+    "compute_attention_map",
     "dither_image",
     "estimate_focal_point",
+    "estimate_smart_crop_center",
+    "find_optimal_crop_center",
     "frame_geometry",
     "frame_photos",
     "load_palette",

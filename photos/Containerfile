@@ -25,14 +25,25 @@ RUN python -m venv /opt/venv \
 
 FROM docker.io/library/python:3.12-slim-bookworm AS runtime
 
+ARG U2NETP_URL=https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx
+ARG U2NETP_SHA256=309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8
+ARG YUNET_URL=https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+ARG YUNET_SHA256=8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
       ca-certificates \
+      curl \
       fonts-dejavu-core \
       openssh-client \
+ && mkdir -p /app/models /state /tmp \
+ && curl -fsSL "$U2NETP_URL" -o /app/models/u2netp.onnx \
+ && echo "${U2NETP_SHA256}  /app/models/u2netp.onnx" | sha256sum -c - \
+ && curl -fsSL "$YUNET_URL" -o /app/models/face_detection_yunet_2023mar.onnx \
+ && echo "${YUNET_SHA256}  /app/models/face_detection_yunet_2023mar.onnx" | sha256sum -c - \
+ && apt-get purge --yes --auto-remove curl \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 1000 --create-home --shell /usr/sbin/nologin reterm \
- && mkdir -p /app /state /tmp \
  && chown -R reterm:reterm /app /state
 
 COPY --from=builder /opt/venv /opt/venv
@@ -42,6 +53,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     RETERM_PHOTOS_STATE_DIR=/state \
     RETERM_PHOTOS_PROFILE_PATH=/app/profile.json \
+    RETERM_PHOTOS_MODELS_DIR=/app/models \
     RETERM_PHOTOS_BIND_HOST=0.0.0.0 \
     RETERM_PHOTOS_PORT=8099
 

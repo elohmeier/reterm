@@ -51,7 +51,7 @@ class AppConfig:
     orientation: str = "portrait"  # portrait | landscape
     icloud_album: str = ""
     local_dir: str = ""
-    framing_mode: str = "auto_diptych"  # auto_diptych | mat | smart_crop
+    framing_mode: str = "smart_crop"  # smart_crop | mat | auto_diptych
     dither_preset: str = "natural"  # natural | vivid | atkinson
     show_captions: bool = True
     timezone: str = "Europe/Berlin"

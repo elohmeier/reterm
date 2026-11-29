@@ -86,7 +86,7 @@ def build_slots(
     *,
     model: str = "e1004",
     orientation: str = "portrait",
-    framing_mode: str = "auto_diptych",
+    framing_mode: str = "smart_crop",
 ) -> list[DeckSlot]:
     """Group active photos into single and (when auto_diptych) 2-up diptych slots."""
     geom = frame_geometry(model, orientation)
@@ -174,7 +174,7 @@ class RotationDeck:
         *,
         model: str = "e1004",
         orientation: str = "portrait",
-        framing_mode: str = "auto_diptych",
+        framing_mode: str = "smart_crop",
         new_photo_guids: list[str] | None = None,
     ) -> list[DeckSlot]:
         """Reconcile persisted shuffle-bag order with the current active slots.
@@ -252,7 +252,7 @@ class RotationDeck:
         *,
         model: str = "e1004",
         orientation: str = "portrait",
-        framing_mode: str = "auto_diptych",
+        framing_mode: str = "smart_crop",
     ) -> list[tuple[str, str, DeckSlot]]:
         """Return up to 5 rolling pages: (page_name, title, slot) with 'today' first."""
         ordered = self.sync_deck(
@@ -290,7 +290,7 @@ class RotationDeck:
         *,
         model: str = "e1004",
         orientation: str = "portrait",
-        framing_mode: str = "auto_diptych",
+        framing_mode: str = "smart_crop",
     ) -> DeckSlot | None:
         """Move forward (+1) or backward (-1), reshuffling when completing a full bag."""
         ordered = self.sync_deck(
@@ -328,7 +328,7 @@ class RotationDeck:
         *,
         model: str = "e1004",
         orientation: str = "portrait",
-        framing_mode: str = "auto_diptych",
+        framing_mode: str = "smart_crop",
     ) -> DeckSlot | None:
         """Jump the deck cursor directly to the slot containing guid."""
         ordered = self.sync_deck(
