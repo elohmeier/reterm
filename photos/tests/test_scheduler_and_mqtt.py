@@ -137,12 +137,21 @@ def test_r6pack_capability_negotiation_and_mqtt_payloads():
     assert sched["tz"] == "CET-1CEST,M3.5.0,M10.5.0/3"
     assert "badge" not in sched
 
-    # HA MQTT Discovery covers sensors, buttons, pause switch, selects, and image entity.
-    disc = dict(build_ha_discovery_messages("reterm-e1004-abc123"))
-    components = {topic.split("/")[1] for topic in disc}
-    assert {"sensor", "button", "switch", "select", "image"} <= components
-    img_cfg = next(v for k, v in disc.items() if "/image/" in k)
-    assert img_cfg["image_topic"] == "reterm-photos/reterm-e1004-abc123/preview.jpg"
+    # HA device-based MQTT Discovery covers sensors, buttons, pause switch, selects, and image entity.
+    disc = dict(
+        build_ha_discovery_messages(
+            "reterm-e1004-abc123", configuration_url="https://halo.example:8110"
+        )
+    )
+    assert list(disc.keys()) == ["homeassistant/device/reterm-photos-reterm-e1004-abc123/config"]
+    payload = next(iter(disc.values()))
+    assert payload["device"]["configuration_url"] == "https://halo.example:8110"
+    platforms = {c["platform"] for c in payload["components"].values()}
+    assert {"sensor", "button", "switch", "select", "image"} <= platforms
+    assert (
+        payload["components"]["preview"]["image_topic"]
+        == "reterm/reterm-e1004-abc123/photos/preview.jpg"
+    )
 
 
 def test_ssh_stager_invokes_forced_command(tmp_path: Path):

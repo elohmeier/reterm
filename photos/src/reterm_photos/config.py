@@ -60,6 +60,7 @@ class AppConfig:
     encoding: str = "auto"  # auto | r6pack | raw
     staging_mode: str = "http"  # http | ssh
     public_base_url: str = ""
+    ui_url: str = ""
     ssh_target: str = ""
     ssh_key: str = "/run/secrets/reterm-photos-ssh-key"
     ssh_known_hosts: str = "/config/known_hosts"
@@ -159,6 +160,7 @@ def load_config(
         "RETERM_PHOTOS_ENCODING": "encoding",
         "RETERM_PHOTOS_STAGING_MODE": "staging_mode",
         "RETERM_PHOTOS_PUBLIC_BASE_URL": "public_base_url",
+        "RETERM_PHOTOS_UI_URL": "ui_url",
         "RETERM_PHOTOS_SSH_TARGET": "ssh_target",
         "RETERM_UPLOAD_TARGET": "ssh_target",
         "RETERM_PHOTOS_SSH_KEY": "ssh_key",
@@ -223,6 +225,7 @@ def load_config(
         encoding=str(raw.get("encoding") or defaults.encoding).lower(),
         staging_mode=str(raw.get("staging_mode") or defaults.staging_mode).lower(),
         public_base_url=str(raw.get("public_base_url") or "").rstrip("/"),
+        ui_url=str(raw.get("ui_url") or "").rstrip("/"),
         ssh_target=str(raw.get("ssh_target") or ""),
         ssh_key=str(raw.get("ssh_key") or defaults.ssh_key),
         ssh_known_hosts=str(raw.get("ssh_known_hosts") or defaults.ssh_known_hosts),

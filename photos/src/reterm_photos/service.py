@@ -94,6 +94,7 @@ class PhotoFrameService:
             password=config.mqtt_password,
             device_id=config.device_id,
             discovery_prefix=config.mqtt_discovery_prefix,
+            configuration_url=config.ui_url,
             on_frame_state=self._handle_frame_state,
             on_control_command=self._handle_mqtt_control,
         )

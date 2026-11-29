@@ -73,31 +73,36 @@ def build_ha_discovery_messages(
     device_id: str,
     *,
     discovery_prefix: str = "homeassistant",
+    configuration_url: str = "",
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Return retained HA MQTT discovery (topic, payload) pairs for the companion controller."""
+    """Return retained HA device-based MQTT discovery (topic, payload) pairs.
+
+    Uses ``homeassistant/device/<id>/config`` and ``reterm/<device_id>/photos/...``
+    so it shares the exact broker ACL as the reterm firmware itself.
+    """
     safe = _safe_id(device_id)
-    base = f"reterm-photos/{device_id}"
+    base = f"reterm/{device_id}/photos"
     state_topic = f"{base}/state"
-    device = {
+    device: dict[str, Any] = {
         "identifiers": [f"reterm_photos_{safe}"],
         "name": f"reterm Photos ({device_id})",
         "manufacturer": "reterm",
         "model": "reterm-photos Companion",
         "via_device": device_id,
     }
+    if configuration_url:
+        device["configuration_url"] = configuration_url
 
-    messages: list[tuple[str, dict[str, Any]]] = []
+    components: dict[str, dict[str, Any]] = {}
 
-    def add(component: str, obj_id: str, config: dict[str, Any]) -> None:
-        uid = f"reterm_photos_{safe}_{obj_id}"
-        topic = f"{discovery_prefix}/{component}/{uid}/config"
-        payload = {"unique_id": uid, "device": device, **config}
-        messages.append((topic, payload))
+    def add(key: str, platform: str, config: dict[str, Any]) -> None:
+        uid = f"reterm_photos_{safe}_{key}"
+        components[key] = {"platform": platform, "unique_id": uid, **config}
 
     # Sensors
     add(
-        "sensor",
         "current_photo",
+        "sensor",
         {
             "name": "Current photo",
             "state_topic": state_topic,
@@ -106,8 +111,8 @@ def build_ha_discovery_messages(
         },
     )
     add(
-        "sensor",
         "album_count",
+        "sensor",
         {
             "name": "Album photo count",
             "state_topic": state_topic,
@@ -117,8 +122,8 @@ def build_ha_discovery_messages(
         },
     )
     add(
-        "sensor",
         "last_sync",
+        "sensor",
         {
             "name": "Last sync",
             "state_topic": state_topic,
@@ -128,8 +133,8 @@ def build_ha_discovery_messages(
         },
     )
     add(
-        "sensor",
         "sync_status",
+        "sensor",
         {
             "name": "Sync status",
             "state_topic": state_topic,
@@ -146,8 +151,8 @@ def build_ha_discovery_messages(
         ("hide_current", "Hide current photo", "mdi:eye-off"),
     ):
         add(
-            "button",
             key,
+            "button",
             {
                 "name": label,
                 "command_topic": f"{base}/cmd/{key}",
@@ -158,8 +163,8 @@ def build_ha_discovery_messages(
 
     # Pause rotation switch
     add(
-        "switch",
         "pause",
+        "switch",
         {
             "name": "Pause rotation",
             "state_topic": state_topic,
@@ -193,8 +198,8 @@ def build_ha_discovery_messages(
         ),
     ):
         add(
-            "select",
             key,
+            "select",
             {
                 "name": label,
                 "state_topic": state_topic,
@@ -207,8 +212,8 @@ def build_ha_discovery_messages(
 
     # MQTT Image entity (live JPEG preview pushed over MQTT)
     add(
-        "image",
         "preview",
+        "image",
         {
             "name": "Current photo preview",
             "image_topic": f"{base}/preview.jpg",
@@ -217,7 +222,16 @@ def build_ha_discovery_messages(
         },
     )
 
-    return messages
+    topic = f"{discovery_prefix}/device/reterm-photos-{safe}/config"
+    payload = {
+        "device": device,
+        "origin": {
+            "name": "reterm-photos",
+            "url": "https://github.com/elohmeier/reterm",
+        },
+        "components": components,
+    }
+    return [(topic, payload)]
 
 
 class MqttPublisher:
@@ -232,6 +246,7 @@ class MqttPublisher:
         password: str,
         device_id: str,
         discovery_prefix: str = "homeassistant",
+        configuration_url: str = "",
         on_frame_state: Callable[[dict[str, Any]], None] | None = None,
         on_control_command: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -241,6 +256,7 @@ class MqttPublisher:
         self.password = password
         self.device_id = device_id
         self.discovery_prefix = discovery_prefix
+        self.configuration_url = configuration_url
         self._on_frame_state = on_frame_state
         self._on_control_command = on_control_command
         self._client: mqtt.Client | None = None
@@ -272,7 +288,7 @@ class MqttPublisher:
                 log.info("Connected to MQTT broker %s:%s", self.host, self.port)
                 self._connected.set()
                 cli.subscribe(f"reterm/{self.device_id}/state", qos=1)
-                cli.subscribe(f"reterm-photos/{self.device_id}/cmd/#", qos=1)
+                cli.subscribe(f"reterm/{self.device_id}/photos/cmd/#", qos=1)
                 self.publish_discovery()
             else:
                 log.warning("MQTT connect returned reason_code=%s", reason_code)
@@ -308,7 +324,7 @@ class MqttPublisher:
     def handle_message(self, topic: str, payload: bytes) -> None:
         """Process incoming MQTT messages (directly callable in unit tests)."""
         state_topic = f"reterm/{self.device_id}/state"
-        cmd_prefix = f"reterm-photos/{self.device_id}/cmd/"
+        cmd_prefix = f"reterm/{self.device_id}/photos/cmd/"
 
         if topic == state_topic:
             try:
@@ -345,7 +361,9 @@ class MqttPublisher:
 
     def publish_discovery(self) -> None:
         for topic, payload in build_ha_discovery_messages(
-            self.device_id, discovery_prefix=self.discovery_prefix
+            self.device_id,
+            discovery_prefix=self.discovery_prefix,
+            configuration_url=self.configuration_url,
         ):
             self._publish(topic, json.dumps(payload), retain=True, qos=1)
 
@@ -361,7 +379,7 @@ class MqttPublisher:
 
     def publish_companion_state(self, state: dict[str, Any]) -> bool:
         return self._publish(
-            f"reterm-photos/{self.device_id}/state",
+            f"reterm/{self.device_id}/photos/state",
             json.dumps(state),
             retain=True,
             qos=1,
@@ -369,7 +387,7 @@ class MqttPublisher:
 
     def publish_preview_jpeg(self, jpeg_bytes: bytes) -> bool:
         return self._publish(
-            f"reterm-photos/{self.device_id}/preview.jpg",
+            f"reterm/{self.device_id}/photos/preview.jpg",
             jpeg_bytes,
             retain=True,
             qos=1,
