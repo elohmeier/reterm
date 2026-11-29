@@ -6,7 +6,14 @@
 #include <Wire.h>
 #include <GxEPD2_7C.h>
 #include <driver/gpio.h>
+#include <esp_rom_sys.h>
 #include <esp_sleep.h>
+#include <esp_wake_stub.h>
+#include <soc/gpio_sig_map.h>
+#include <soc/gpio_struct.h>
+#include <soc/io_mux_reg.h>
+#include <soc/rtc.h>
+#include <soc/rtc_cntl_reg.h>
 #include <qrcode.h>
 #include <reterm.h>
 
@@ -52,14 +59,172 @@ constexpr uint16_t kBatteryCurveMv[101] = {
     3955, 3965, 3976, 3987, 3998, 4010, 4022, 4034, 4047, 4061,
     4113,
 };
-// IQS323 register 0x10 (SYSTEM_STATUS, 2 bytes): byte 1 carries per-channel
-// proximity (bits 0/2/4) and touch (bits 1/3/5) flags for CH0/CH1/CH2.
+// IQS323 register 0x10..0x18 (18 bytes): SYSTEM_STATUS[2], GESTURES[2],
+// SLIDER[2], CH0..CH2 COUNTS[2]+LTA[2]. Byte 1 of SYSTEM_STATUS carries
+// per-channel proximity (bits 0/2/4) and touch (bits 1/3/5) flags.
+constexpr size_t kTouchFrameBytes = 18;
+constexpr uint8_t kTouchShowResetMask = 1u << 7;  // SYSTEM_STATUS byte 0
+constexpr uint8_t kTouchAckResetMask = 1u << 0;   // SYSTEM_CONTROL byte 0
+constexpr uint8_t kTouchEventModeMask = 1u << 7;  // SYSTEM_CONTROL byte 0
 constexpr uint8_t kTouchCh0ProxMask = 1u << 0;
 constexpr uint8_t kTouchCh0Mask = 1u << 1;      // left
 constexpr uint8_t kTouchCh1ProxMask = 1u << 2;
 constexpr uint8_t kTouchCh1Mask = 1u << 3;      // middle
 constexpr uint8_t kTouchCh2ProxMask = 1u << 4;
 constexpr uint8_t kTouchCh2Mask = 1u << 5;      // right
+
+// Deep-sleep RTC wake stub capture. The IQS323's RDY comms window closes in
+// ~100 ms and quick left/right taps release before the ESP32-S3 finishes cold
+// booting from flash (~250-350 ms). Reading 0x10..0x18 in RTC IRAM right after
+// EXT0 wakes the chip latches the tapped channel while the finger is still
+// down and RDY is still low.
+RTC_DATA_ATTR uint8_t g_wakeTouchValid = 0;
+RTC_DATA_ATTR uint8_t g_wakeTouchFrame[kTouchFrameBytes] = {};
+
+static inline __attribute__((always_inline)) void stubFeedWdt() {
+  REG_WRITE(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
+}
+
+static inline __attribute__((always_inline)) void stubSdaHigh() {
+  GPIO.out1_w1ts.data = (1u << (kTouchSda - 32));
+}
+
+static inline __attribute__((always_inline)) void stubSdaLow() {
+  GPIO.out1_w1tc.data = (1u << (kTouchSda - 32));
+}
+
+static inline __attribute__((always_inline)) bool stubSdaRead() {
+  return (GPIO.in1.data & (1u << (kTouchSda - 32))) != 0;
+}
+
+static inline __attribute__((always_inline)) void stubSclLow() {
+  GPIO.out1_w1tc.data = (1u << (kTouchScl - 32));
+}
+
+static inline __attribute__((always_inline)) void stubSclHigh() {
+  GPIO.out1_w1ts.data = (1u << (kTouchScl - 32));
+  // Honor IQS323 clock stretching up to ~500 us.
+  for (int i = 0; i < 100; ++i) {
+    if (GPIO.in1.data & (1u << (kTouchScl - 32))) break;
+    esp_rom_delay_us(5);
+  }
+}
+
+static inline __attribute__((always_inline)) void stubI2cStart() {
+  stubSdaHigh();
+  stubSclHigh();
+  esp_rom_delay_us(6);
+  stubSdaLow();
+  esp_rom_delay_us(6);
+  stubSclLow();
+  esp_rom_delay_us(6);
+}
+
+static inline __attribute__((always_inline)) void stubI2cStop() {
+  stubSdaLow();
+  stubSclLow();
+  esp_rom_delay_us(6);
+  stubSclHigh();
+  esp_rom_delay_us(6);
+  stubSdaHigh();
+  esp_rom_delay_us(6);
+}
+
+static inline __attribute__((always_inline)) bool stubI2cWriteByte(uint8_t byte) {
+  for (int bit = 7; bit >= 0; --bit) {
+    stubSclLow();
+    esp_rom_delay_us(4);
+    if (byte & (1u << bit)) {
+      stubSdaHigh();
+    } else {
+      stubSdaLow();
+    }
+    esp_rom_delay_us(4);
+    stubSclHigh();
+    esp_rom_delay_us(6);
+    stubFeedWdt();
+  }
+  stubSclLow();
+  esp_rom_delay_us(4);
+  stubSdaHigh();
+  esp_rom_delay_us(4);
+  stubSclHigh();
+  esp_rom_delay_us(4);
+  const bool ack = !stubSdaRead();
+  esp_rom_delay_us(4);
+  stubSclLow();
+  esp_rom_delay_us(6);
+  return ack;
+}
+
+static inline __attribute__((always_inline)) uint8_t stubI2cReadByte(bool ack) {
+  uint8_t byte = 0;
+  stubSdaHigh();
+  for (int bit = 7; bit >= 0; --bit) {
+    stubSclLow();
+    esp_rom_delay_us(6);
+    stubSclHigh();
+    esp_rom_delay_us(4);
+    if (stubSdaRead()) byte |= uint8_t(1u << bit);
+    esp_rom_delay_us(4);
+    stubFeedWdt();
+  }
+  stubSclLow();
+  esp_rom_delay_us(4);
+  if (ack) {
+    stubSdaLow();
+  } else {
+    stubSdaHigh();
+  }
+  esp_rom_delay_us(4);
+  stubSclHigh();
+  esp_rom_delay_us(6);
+  stubSclLow();
+  esp_rom_delay_us(6);
+  return byte;
+}
+
+// Runs in RTC IRAM before the flash bootloader starts; must touch only RTC
+// data, ROM helpers, and direct hardware registers (never DROM/flash tables).
+extern "C" void RTC_IRAM_ATTR e1004TouchWakeStub(void) {
+  g_wakeTouchValid = 0;
+  if (esp_wake_stub_get_wakeup_cause() & RTC_EXT0_TRIG_EN) {
+    // Configure GPIO 39 (SDA) and GPIO 40 (SCL) as open-drain GPIO with pull-up.
+    PIN_FUNC_SELECT(IO_MUX_GPIO39_REG, PIN_FUNC_GPIO);
+    PIN_INPUT_ENABLE(IO_MUX_GPIO39_REG);
+    PIN_PULLUP_EN(IO_MUX_GPIO39_REG);
+    GPIO.func_out_sel_cfg[kTouchSda].func_sel = SIG_GPIO_OUT_IDX;
+    GPIO.pin[kTouchSda].pad_driver = 1;
+
+    PIN_FUNC_SELECT(IO_MUX_GPIO40_REG, PIN_FUNC_GPIO);
+    PIN_INPUT_ENABLE(IO_MUX_GPIO40_REG);
+    PIN_PULLUP_EN(IO_MUX_GPIO40_REG);
+    GPIO.func_out_sel_cfg[kTouchScl].func_sel = SIG_GPIO_OUT_IDX;
+    GPIO.pin[kTouchScl].pad_driver = 1;
+
+    stubSdaHigh();
+    stubSclHigh();
+    GPIO.enable1_w1ts.data =
+        (1u << (kTouchSda - 32)) | (1u << (kTouchScl - 32));
+    esp_rom_delay_us(20);
+
+    bool ok = false;
+    stubI2cStart();
+    if (stubI2cWriteByte(uint8_t((kTouchAddress << 1) | 0u)) &&
+        stubI2cWriteByte(0x10u)) {
+      stubI2cStart();
+      if (stubI2cWriteByte(uint8_t((kTouchAddress << 1) | 1u))) {
+        for (size_t i = 0; i < kTouchFrameBytes; ++i) {
+          g_wakeTouchFrame[i] = stubI2cReadByte(i + 1 < kTouchFrameBytes);
+        }
+        ok = true;
+      }
+    }
+    stubI2cStop();
+    g_wakeTouchValid = ok ? 1 : 0;
+  }
+  esp_default_wake_deep_sleep();
+}
 
 SPIClass epaperSpi(HSPI);
 GxEPD2_7C<GxEPD2_T133A01_1200x1600, 40> display(
@@ -177,12 +342,18 @@ bool openTouchWindow() {
   return digitalRead(kButton) == LOW;
 }
 
-bool writeTouchRegister(uint8_t address, uint8_t value) {
+bool writeTouchRegisters(uint8_t address, const uint8_t *data, size_t length) {
   if (!openTouchWindow()) return false;
   Wire.beginTransmission(kTouchAddress);
   Wire.write(address);
-  Wire.write(value);
-  return Wire.endTransmission() == 0;
+  for (size_t i = 0; i < length; ++i) Wire.write(data[i]);
+  const bool ok = Wire.endTransmission(true) == 0;
+  delay(2);
+  return ok;
+}
+
+bool writeTouchRegister(uint8_t address, uint8_t value) {
+  return writeTouchRegisters(address, &value, 1);
 }
 
 bool readTouchRegister(uint8_t address, uint8_t *data, size_t length) {
@@ -192,22 +363,33 @@ bool readTouchRegister(uint8_t address, uint8_t *data, size_t length) {
   if (Wire.endTransmission(false) != 0) return false;
   if (Wire.requestFrom(kTouchAddress, length) != length) return false;
   for (size_t i = 0; i < length; ++i) data[i] = Wire.read();
+  delay(2);
   return true;
 }
 
 void prepareTouchWake() {
-  // Tap mode reports changes from any of the three channels. Event mode then
-  // keeps RDY high during sleep except for a real touch/release event.
+  // Read SYSTEM_STATUS first to detect SHOW_RESET and clear any pending event.
+  uint8_t status[kTouchFrameBytes] = {};
+  const bool hadStatus = readTouchRegister(0x10, status, 2);
+  const bool showReset = hadStatus && (status[0] & kTouchShowResetMask);
+
+  // Tap mode: GESTURE_SELECT=0x09, EVENTS_ENABLE=0x02 (touch events only).
   writeTouchRegister(0xa0, 0x09);
   writeTouchRegister(0xd3, 0x02);
+
+  // Preserve both bytes of the 16-bit SYSTEM_CONTROL (0xC0) register while
+  // enabling Event Mode (and acknowledging SHOW_RESET if present, otherwise
+  // the IQS323 stays in streaming mode and ignores Event Mode).
   uint8_t control[2] = {};
   if (readTouchRegister(0xc0, control, sizeof(control))) {
-    writeTouchRegister(0xc0, control[0] | 0x80);
+    control[0] |= kTouchEventModeMask;
+    if (showReset) control[0] |= kTouchAckResetMask;
+    writeTouchRegisters(0xc0, control, sizeof(control));
   }
 
-  // Reading status acknowledges any event that led us here. If a control is
-  // still held, wait briefly for release and acknowledge that transition too.
-  uint8_t status[18];
+  // Acknowledge any event that led us here. If a pad is still held, wait
+  // briefly for release and acknowledge that transition so RDY sits HIGH
+  // before EXT0 deep sleep is armed.
   readTouchRegister(0x10, status, sizeof(status));
   const uint32_t releaseDeadline = millis() + 1500;
   while (digitalRead(kButton) == LOW &&
@@ -347,6 +529,8 @@ class E1004Board final : public reterm::Board {
   void prepareSleep() override {
     pinMode(kButton, INPUT_PULLUP);
     prepareTouchWake();
+    g_wakeTouchValid = 0;
+    esp_set_deep_sleep_wake_stub(&e1004TouchWakeStub);
     esp_sleep_enable_ext0_wakeup(kButton, 0);
 
     // Park peripheral load switches and LED LOW and latch them through deep
@@ -386,44 +570,119 @@ class E1004Board final : public reterm::Board {
 
 E1004Board board;
 
+enum class TouchPad : uint8_t { None, Left, Middle, Right };
+
+const char *touchPadName(TouchPad pad) {
+  switch (pad) {
+    case TouchPad::Left: return "LEFT";
+    case TouchPad::Middle: return "MIDDLE";
+    case TouchPad::Right: return "RIGHT";
+    default: return "NONE";
+  }
+}
+
 bool readTouchStatus(uint8_t status[2]) {
   return readTouchRegister(0x10, status, 2);
+}
+
+bool readTouchFrame(uint8_t frame[kTouchFrameBytes]) {
+  return readTouchRegister(0x10, frame, kTouchFrameBytes);
+}
+
+TouchPad classifyTouchPad(const uint8_t frame[kTouchFrameBytes],
+                          int32_t deltas[3]) {
+  for (int ch = 0; ch < 3; ++ch) {
+    const size_t off = 6 + size_t(ch) * 4;
+    const uint16_t counts = uint16_t(frame[off]) | (uint16_t(frame[off + 1]) << 8);
+    const uint16_t lta = uint16_t(frame[off + 2]) | (uint16_t(frame[off + 3]) << 8);
+    int32_t diff = int32_t(lta) - int32_t(counts);
+    if (diff < 0) diff = -diff;
+    deltas[ch] = diff;
+  }
+
+  auto pickStrongest = [&](uint8_t chMask) -> TouchPad {
+    int best = -1;
+    int32_t bestDelta = -1;
+    for (int ch = 0; ch < 3; ++ch) {
+      if (!(chMask & (1u << ch))) continue;
+      if (best < 0 || deltas[ch] > bestDelta) {
+        best = ch;
+        bestDelta = deltas[ch];
+      }
+    }
+    if (best == 0) return TouchPad::Left;
+    if (best == 1) return TouchPad::Middle;
+    if (best == 2) return TouchPad::Right;
+    return TouchPad::None;
+  };
+
+  const uint8_t s1 = frame[1];
+  // Prefer touch flags; when a finger brushes an adjacent pad, break ties
+  // using the per-channel LTA-vs-counts delta instead of dropping the tap.
+  const uint8_t touchBits =
+      ((s1 & kTouchCh0Mask) ? 1u : 0u) |
+      ((s1 & kTouchCh1Mask) ? 2u : 0u) |
+      ((s1 & kTouchCh2Mask) ? 4u : 0u);
+  if (touchBits) return pickStrongest(touchBits);
+
+  // If a brief tap already fell below the touch threshold, check proximity.
+  const uint8_t proxBits =
+      ((s1 & kTouchCh0ProxMask) ? 1u : 0u) |
+      ((s1 & kTouchCh1ProxMask) ? 2u : 0u) |
+      ((s1 & kTouchCh2ProxMask) ? 4u : 0u);
+  if (proxBits) return pickStrongest(proxBits);
+
+  // Final fallback: residual capacitive delta when flags just cleared.
+  int best = 0;
+  int32_t second = 0;
+  for (int ch = 1; ch < 3; ++ch) {
+    if (deltas[ch] > deltas[best]) {
+      second = deltas[best];
+      best = ch;
+    } else if (deltas[ch] > second) {
+      second = deltas[ch];
+    }
+  }
+  if (deltas[best] >= 15 && deltas[best] >= second + 6) {
+    return pickStrongest(uint8_t(1u << best));
+  }
+  return TouchPad::None;
 }
 
 // Measures how long any bit in `holdMask` stays asserted in register 0x10
 // byte 1, up to `maxMs`. Prefers natural RDY windows (event mode signals both
 // touch and release) and falls back to gentle 250 ms polling so we never
 // trigger the IQS323's force-comms lockup.
-uint32_t measureTouchHold(uint8_t holdMask, uint32_t startedAt, uint32_t maxMs) {
+uint32_t measureTouchHold(uint8_t holdMask, uint32_t startedAt, uint32_t maxMs,
+                          uint32_t leadMs) {
+  uint8_t status[2] = {};
+  if (!readTouchStatus(status) || !(status[1] & holdMask)) {
+    return 0;  // already released by the time setup() reached us
+  }
   uint32_t lastPoll = millis();
-  while (millis() - startedAt < maxMs) {
+  while (millis() - startedAt + leadMs < maxMs) {
     delay(20);
     const bool rdy = digitalRead(kButton) == LOW;
     if (!rdy && millis() - lastPoll < 250) continue;
-    uint8_t status[2] = {};
     lastPoll = millis();
     if (readTouchStatus(status) && !(status[1] & holdMask)) break;
   }
-  return millis() - startedAt;
+  return (millis() - startedAt) + leadMs;
 }
 
-void handleTouchWake(bool touchOk, const uint8_t touchStatus[2],
+void handleTouchWake(bool touchOk, bool fromStub,
+                     const uint8_t touchFrame[kTouchFrameBytes],
                      uint32_t touchWakeMs) {
-  bool left = touchOk && (touchStatus[1] & kTouchCh0Mask);
-  bool middle = touchOk && (touchStatus[1] & kTouchCh1Mask);
-  bool right = touchOk && (touchStatus[1] & kTouchCh2Mask);
-  // If a brief tap already released during boot, fall back to proximity flags.
-  if (touchOk && !(left || middle || right)) {
-    left = touchStatus[1] & kTouchCh0ProxMask;
-    middle = touchStatus[1] & kTouchCh1ProxMask;
-    right = touchStatus[1] & kTouchCh2ProxMask;
-  }
-  Serial.printf("E1004 touch status: ok=%d s0=0x%02x s1=0x%02x (L=%d M=%d R=%d)\n",
-                touchOk ? 1 : 0, touchStatus[0], touchStatus[1],
-                left ? 1 : 0, middle ? 1 : 0, right ? 1 : 0);
+  int32_t deltas[3] = {};
+  const TouchPad pad =
+      touchOk ? classifyTouchPad(touchFrame, deltas) : TouchPad::None;
+  Serial.printf(
+      "E1004 touch status: ok=%d stub=%d s0=0x%02x s1=0x%02x d=[%ld,%ld,%ld] -> %s\n",
+      touchOk ? 1 : 0, fromStub ? 1 : 0, touchFrame[0], touchFrame[1],
+      (long)deltas[0], (long)deltas[1], (long)deltas[2], touchPadName(pad));
 
   const size_t pages = reterm::pageCount();
-  if (pages > 1 && left && !middle && !right) {
+  if (pages > 1 && pad == TouchPad::Left) {
     const int count = int(pages);
     const int cur = reterm::shownPage() >= 0 ? reterm::shownPage() : 0;
     const int prev = (cur - 1 + count) % count;
@@ -432,7 +691,7 @@ void handleTouchWake(bool touchOk, const uint8_t touchStatus[2],
     g_suppressButtonWake = true;
     return;
   }
-  if (pages > 1 && right && !middle && !left) {
+  if (pages > 1 && pad == TouchPad::Right) {
     const int count = int(pages);
     const int cur = reterm::shownPage() >= 0 ? reterm::shownPage() : 0;
     const int next = (cur + 1) % count;
@@ -443,12 +702,18 @@ void handleTouchWake(bool touchOk, const uint8_t touchStatus[2],
   }
 
   // Middle pad (or any pad when no multi-page deck exists): classify by hold
-  // duration.
-  const uint8_t activeMask =
-      touchOk ? uint8_t(touchStatus[1] & (kTouchCh0Mask | kTouchCh1Mask | kTouchCh2Mask))
+  // duration. Account for ~250 ms of cold-boot latency when the pad is still
+  // held at setup().
+  uint8_t activeMask =
+      touchOk ? uint8_t(touchFrame[1] & (kTouchCh0Mask | kTouchCh1Mask | kTouchCh2Mask))
               : 0;
+  if (!activeMask && pad != TouchPad::None) {
+    activeMask = kTouchCh0Mask | kTouchCh1Mask | kTouchCh2Mask;
+  }
   const uint32_t held =
-      activeMask ? measureTouchHold(activeMask, touchWakeMs, 5000) : 0;
+      activeMask ? measureTouchHold(activeMask, touchWakeMs, 5000,
+                                    fromStub ? 250 : 0)
+                 : 0;
   Serial.printf("E1004 touch MIDDLE hold = %lu ms\n", (unsigned long)held);
 
   if (held >= 5000) {
@@ -478,12 +743,23 @@ void setup() {
   Wire.setClock(100000);
   pinMode(kButton, INPUT_PULLUP);
 
-  // Sample the IQS323 right away on EXT0 wakes so brief taps are still latched.
+  // Prefer the RTC wake stub's immediate 18-byte capture on EXT0 wakes so
+  // brief left/right taps are preserved across ESP32-S3 boot latency.
   const uint32_t touchWakeMs = millis();
-  uint8_t touchStatus[2] = {};
+  uint8_t touchFrame[kTouchFrameBytes] = {};
   bool touchOk = false;
+  bool fromStub = false;
   if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
-    touchOk = readTouchStatus(touchStatus);
+    if (g_wakeTouchValid) {
+      memcpy(touchFrame, g_wakeTouchFrame, kTouchFrameBytes);
+      g_wakeTouchValid = 0;
+      touchOk = true;
+      fromStub = true;
+    } else {
+      touchOk = readTouchFrame(touchFrame);
+    }
+  } else {
+    g_wakeTouchValid = 0;
   }
 
   Serial.begin(reterm::kImageBaud);
@@ -493,7 +769,7 @@ void setup() {
 
   reterm::begin(board);
   if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
-    handleTouchWake(touchOk, touchStatus, touchWakeMs);
+    handleTouchWake(touchOk, fromStub, touchFrame, touchWakeMs);
   }
   reterm::run(board);
 }
