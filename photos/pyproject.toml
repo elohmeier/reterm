@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reterm-photos"
+version = "0.1.0"
+description = "Curated iCloud Shared Album and photo frame companion for reTerminal E1004/E1001 e-ink displays"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "numpy>=2.1,<3",
+    "paho-mqtt>=2.1,<3",
+    "pillow>=11.0,<13",
+    "pillow-heif>=0.20,<2",
+    "pydantic>=2.9,<3",
+    "python-multipart>=0.0.12,<1",
+    "pyyaml>=6.0,<7",
+    "uvicorn[standard]>=0.32,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.24,<1",
+    "ruff>=0.8,<1",
+]
+
+[project.scripts]
+reterm-photos = "reterm_photos.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reterm_photos"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+

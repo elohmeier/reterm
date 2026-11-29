@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>reterm Photos</title>
+  <link rel="stylesheet" href="./static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <div>
+        <h1>reterm Photos</h1>
+        <p id="deviceSubtitle" class="subtle">Loading frame…</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <label class="btn btn-ghost upload-btn">
+        Upload photo
+        <input id="uploadInput" type="file" accept="image/*" hidden>
+      </label>
+      <button id="syncBtn" class="btn btn-ghost" type="button">Sync album</button>
+      <button id="settingsBtn" class="btn btn-solid" type="button">Settings</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="frame-stage">
+        <div id="bezel" class="frame-bezel portrait">
+          <img id="heroImg" alt="Current frame preview">
+          <div id="heroEmpty" class="empty-stage" hidden>
+            <p>No photos yet.</p>
+            <p class="subtle">Add an iCloud Shared Album in Settings or upload a photo.</p>
+          </div>
+        </div>
+        <div class="proof-tabs" role="tablist" aria-label="Preview mode">
+          <button class="proof-tab active" data-proof="working" type="button">Dithered</button>
+          <button class="proof-tab" data-proof="measured" type="button">Spectra Proof</button>
+          <button class="proof-tab" data-proof="original" type="button">Original</button>
+        </div>
+      </div>
+
+      <div class="hero-meta">
+        <div class="eyebrow">Now Queued for Frame</div>
+        <h2 id="heroCaption">—</h2>
+
+        <div class="transport">
+          <button id="prevBtn" class="btn btn-ghost" type="button">← Previous</button>
+          <button id="pauseBtn" class="btn btn-ghost" type="button">Pause</button>
+          <button id="nextBtn" class="btn btn-solid" type="button">Next →</button>
+        </div>
+
+        <dl class="telemetry">
+          <div><dt>Battery</dt><dd id="statBattery">—</dd></div>
+          <div><dt>Next Wake</dt><dd id="statWake">—</dd></div>
+          <div><dt>Encoding</dt><dd id="statEncoding">—</dd></div>
+          <div><dt>Sync</dt><dd id="statSync">—</dd></div>
+        </dl>
+
+        <div class="upnext">
+          <h3>Rolling 5-Page Frame Cache</h3>
+          <div id="windowStrip" class="window-strip"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="gallery-section">
+      <div class="gallery-header">
+        <div>
+          <h2>Album Gallery</h2>
+          <p id="galleryCount" class="subtle">0 photos</p>
+        </div>
+        <label class="toggle-hidden">
+          <input id="showHiddenToggle" type="checkbox">
+          <span>Show hidden</span>
+        </label>
+      </div>
+      <div id="galleryGrid" class="gallery-grid"></div>
+    </section>
+  </main>
+
+  <!-- Per-photo modal -->
+  <dialog id="photoModal" class="modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modalTitle">Edit Photo</h3>
+        <button id="modalClose" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-preview-wrap">
+          <div id="focalContainer" class="focal-container" title="Click to set crop focal point">
+            <img id="modalPreview" alt="Live dither preview">
+            <div id="focalDot" class="focal-dot" hidden></div>
+          </div>
+          <div class="proof-tabs small">
+            <button class="modal-proof active" data-proof="working" type="button">Dithered</button>
+            <button class="modal-proof" data-proof="measured" type="button">Spectra Proof</button>
+            <button class="modal-proof" data-proof="original" type="button">Original</button>
+          </div>
+          <p class="subtle hint">Click anywhere on the preview to set the smart-crop focal point.</p>
+        </div>
+        <form id="photoForm" class="modal-controls">
+          <label>
+            Caption
+            <input id="photoCaption" type="text" placeholder="Optional caption">
+          </label>
+          <label>
+            Framing Override
+            <select id="photoFraming">
+              <option value="">Use global default</option>
+              <option value="auto_diptych">Auto Diptych</option>
+              <option value="mat">Gallery Mat</option>
+              <option value="smart_crop">Smart Crop</option>
+            </select>
+          </label>
+          <label>
+            Dither Preset Override
+            <select id="photoPreset">
+              <option value="">Use global default</option>
+              <option value="natural">Natural</option>
+              <option value="vivid">Vivid</option>
+              <option value="atkinson">Atkinson</option>
+            </select>
+          </label>
+          <div class="row-actions">
+            <button id="resetFocalBtn" class="btn btn-ghost" type="button">Auto focal point</button>
+            <button id="showNowBtn" class="btn btn-ghost" type="button">Show on frame</button>
+          </div>
+          <div class="row-actions">
+            <button id="modalPinBtn" class="btn btn-ghost" type="button">Pin</button>
+            <button id="modalHideBtn" class="btn btn-ghost" type="button">Hide</button>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-solid" type="submit">Save &amp; Render</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings drawer -->
+  <dialog id="settingsDrawer" class="drawer">
+    <form id="settingsForm" class="drawer-card">
+      <div class="modal-header">
+        <h3>Frame Settings</h3>
+        <button id="drawerClose" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="drawer-body">
+        <label>
+          iCloud Shared Album URL or Token
+          <input id="setAlbum" type="text" placeholder="https://www.icloud.com/sharedalbum/#B0z...">
+        </label>
+        <label>
+          Frame Orientation
+          <select id="setOrientation">
+            <option value="portrait">Portrait (1200×1600)</option>
+            <option value="landscape">Landscape (1600×1200)</option>
+          </select>
+        </label>
+        <label>
+          Framing Mode
+          <select id="setFraming">
+            <option value="auto_diptych">Auto Diptych (cover + 2-up)</option>
+            <option value="mat">Gallery Mat (passe-partout)</option>
+            <option value="smart_crop">Smart Crop (full bleed)</option>
+          </select>
+        </label>
+        <label>
+          Dither Preset
+          <select id="setPreset">
+            <option value="natural">Natural (balanced Oklab FS)</option>
+            <option value="vivid">Vivid (richer Spectra pigments)</option>
+            <option value="atkinson">Atkinson (airy highlights)</option>
+          </select>
+        </label>
+        <label>
+          Daily Rotation Times (HH:MM, comma-separated)
+          <input id="setTimes" type="text" placeholder="06:30">
+        </label>
+        <label>
+          Timezone
+          <input id="setTimezone" type="text" placeholder="Europe/Berlin">
+        </label>
+        <label>
+          Wire Encoding
+          <select id="setEncoding">
+            <option value="auto">Auto (r6pack when supported)</option>
+            <option value="r6pack">r6pack (640 KB lossless)</option>
+            <option value="raw">raw 4bpp (960 KB)</option>
+          </select>
+        </label>
+        <label class="checkbox-row">
+          <input id="setCaptions" type="checkbox">
+          <span>Show subtle caption &amp; date on mats/diptychs</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-solid" type="submit">Apply Settings</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="./static/app.js"></script>
+</body>
+</html>
